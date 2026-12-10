@@ -33,10 +33,20 @@ phylax scan [OPTIONS] <PATHS...>
 
 - Single files are scanned directly
 - Directories are recursed (hidden files/dirs starting with `.` are skipped)
-- Files > 50 MB are skipped with a warning
+- Files > 50 MB (or `[scan] max_file_size`) are skipped and reported as `[skipped]`
 - If >= 4 files, scanning is parallelized across 4 threads
-- Per-scan allocation limit: 200 MB
-- Symlinks are rejected (O_NOFOLLOW)
+- A symlink to a file of 64 KiB or less is followed; a larger one is `[skipped]`
+- FIFOs, sockets and devices are `[skipped]`, never opened
+- A file or directory that cannot be read is `[error]` and makes the exit code 2
+
+**Output lines:**
+
+| Line | Meaning |
+|------|---------|
+| `[!] <path>` | Scanned, with findings listed below it |
+| `[ok] <path>` | Scanned, no findings |
+| `[skipped] <path>: <reason>` | Left out on purpose; not scanned |
+| `[error] <path>: <reason>` | Could not be read; not scanned |
 
 **Scan Pipeline:**
 
@@ -54,13 +64,17 @@ phylax scan [OPTIONS] <PATHS...>
 | 0 | Scan complete, no findings at or above threshold |
 | 1 (default) | Findings at or above severity threshold |
 | N | Custom exit code via `--exit-code` |
+| 2 | Incomplete: something could not be read, or nothing was scanned (since 1.3.4) |
+
+Findings win over an incomplete scan. Avoid `--exit-code 2`: it makes the two
+indistinguishable.
 
 **Examples:**
 
 ```bash
 phylax scan /tmp/suspicious
 phylax scan /home/user/downloads --rules custom.yar
-phylax scan /opt/uploads --severity-threshold high --exit-code 2
+phylax scan /opt/uploads --severity-threshold high --exit-code 3
 ```
 
 ### phylax report
@@ -83,6 +97,10 @@ phylax report [OPTIONS] <PATH>
 - **markdown** (default): Pipe-escaped table with findings, severity, and metadata
 - **json**: Machine-readable JSON with all scan results and metadata
 - **sarif**: SARIF v2.1.0 format for integration with code analysis platforms
+
+Every format lists the targets that were not scanned and why. The exit code is 2 when
+something could not be read or nothing was scanned, otherwise 0: findings do not
+change it.
 
 **Examples:**
 
@@ -156,7 +174,12 @@ phylax daemon [OPTIONS]
 {"findings":N,"status":"ok"}
 ```
 
-Where `N` is the number of threat findings.
+Where `N` is the number of threat findings. A path that was not scanned answers with
+the reason instead (since 1.3.4):
+
+```json
+{"findings":0,"status":"error","error":"cannot be read"}
+```
 
 **Behavior:**
 

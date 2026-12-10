@@ -260,7 +260,9 @@ The daemon provides a simple Unix domain socket interface for local tool integra
 {"findings":N,"status":"ok"}
 ```
 
-Where `N` is the count of threat findings detected.
+Where `N` is the count of threat findings detected. Check `status` before `findings`: a
+path that was not scanned answers
+`{"findings":0,"status":"error","error":"<reason>"}` (since 1.3.4).
 
 ### Client Examples
 
@@ -312,13 +314,14 @@ phylax scan /build/output --severity-threshold info
 The `--exit-code` flag sets the specific exit code returned when the threshold is met:
 
 ```bash
-phylax scan /build --severity-threshold medium --exit-code 2
+phylax scan /build --severity-threshold medium --exit-code 3
 ```
 
 | Exit Code | Meaning |
 |-----------|---------|
 | 0 | No findings at or above threshold |
 | N | Findings detected at or above threshold (N from `--exit-code`, default 1) |
+| 2 | The scan was incomplete: something could not be read, or nothing was scanned (since 1.3.4) |
 
 ### SARIF Output
 

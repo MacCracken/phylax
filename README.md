@@ -120,7 +120,7 @@ Phylax is written in [Cyrius](https://github.com/MacCracken/cyrius) and compiles
 
 ```bash
 CYRIUS_DCE=1 cyrius build src/main.cyr build/phylax   # ~0.92 MB static binary (1.3.2)
-for t in tests/*.tcyr; do cyrius test "$t"; done      # 523 assertions across 19 files
+for t in tests/*.tcyr; do cyrius test "$t"; done      # 575 assertions across 19 files
 for t in tests/*.tcyr; do cyrius test --aarch64 "$t"; done   # the same suite on aarch64 (qemu)
 cyrius bench tests/phylax.bcyr                        # benchmark groups
 ```
@@ -136,7 +136,7 @@ cyrius bench tests/phylax.bcyr                        # benchmark groups
 - **majra** 2.13.0 — pubsub/counter (vestigial since bote-core dropped `events_majra`; staged, DCE-pruned)
 - **libro** 2.11.3 — belt-and-suspenders pin aligned to bote's transitive libro (DCE-pruned)
 
-Targets: x86_64 Linux and aarch64 Linux (the full suite runs on both; aarch64 under qemu in CI).
+Targets: x86_64 Linux and aarch64 Linux (the full suite runs on both; aarch64 under qemu in CI). AGNOS x86_64 (`cyrius build --agnos`) also works, without `watch` and `daemon`: it has no inotify or Unix sockets.
 
 Zero external runtime dependencies. No libc, no allocator, no async runtime.
 

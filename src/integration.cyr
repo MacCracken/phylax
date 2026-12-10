@@ -352,7 +352,7 @@ fn phylax_scan_handler(args, claims) {
         return "{\"error\":\"missing target parameter\"}";
     }
 
-    var data_str = phylax_read_file(str_to_cstr(target));
+    var data_str = phylax_read_scan_target(str_to_cstr(target));
     if (data_str == 0) {
         return "{\"error\":\"failed to read file\"}";
     }

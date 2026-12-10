@@ -128,7 +128,7 @@ fn read_file_roundtrip(path, size) {
 
 fn test_read_file_sizes() {
     test_group("read_file_sizes");
-    sys_mkdir(RF_DIR, 448);
+    xmkdir(RF_DIR, 448);
 
     assert_eq(0o100000, 32768, "0o100000 is S_IFREG; a bare leading zero would be decimal");
     assert_eq(read_file_roundtrip("/tmp/phylax-test-utils/small.bin", 4096), 1, "4 KiB file reads (heap path)");

@@ -23,22 +23,19 @@ fn collect_files(paths, max_size) {
 }
 
 fn collect_files_recurse(files, path, max_size) {
-    # Try listing as directory first
-    var entries = dir_list(path);
-
-    if (entries == 0) {
-        # Not a directory — treat as a single file
-        # Check size by reading (we'll skip oversized files during scan)
+    if (is_dir(path) == 0) {
+        # A file, or something run_scan will report as not scanned.
         vec_push(files, path);
         return 0;
     }
 
+    var entries = vec_new();
+    if (dir_list_checked(path, entries) < 0) {
+        # Its files are unknown: pass the directory on, so run_scan reports it as
+        # unreadable. (An empty directory lists fine and adds nothing.)
+        vec_push(files, path);
+    }
     var nentries = vec_len(entries);
-    if (nentries == 0) {
-        # Empty directory or dir_list returned empty vec (also a file)
-        vec_push(files, path);
-        return 0;
-    }
 
     # It's a directory — recurse into entries
     for (var i = 0; i < nentries; i = i + 1) {
@@ -95,12 +92,55 @@ fn load_custom_rules_once(engine, rules_path) {
     return ncr;
 }
 
+# Read the file `cpath` names for `result`'s scan. Returns its contents as a Str,
+# or 0 when there is nothing to analyze: an empty file, which is scanned and clean,
+# or a target marked not scanned on `result`, which is neither.
+#
+# ⚠ Until 1.3.4 every one of these cases came back as a result with no findings,
+# which `scan` printed as `[ok]`, `report` counted as clean and the daemon answered
+# with "status":"ok".
+fn scan_read_target(result, cpath) {
+    var is_link = 0;
+    if (phylax_lstat_kind(cpath) == PHYLAX_KIND_LINK) { is_link = 1; }
+
+    var kind = phylax_file_kind(cpath);
+    if (kind < 0) {
+        if (is_link == 1) {
+            return scan_result_not_scanned(result, SCAN_STATUS_SKIPPED, "symbolic link that leads nowhere");
+        }
+        return scan_result_not_scanned(result, SCAN_STATUS_UNREADABLE, "cannot be read");
+    }
+    if (kind == PHYLAX_KIND_DIR) {
+        return scan_result_not_scanned(result, SCAN_STATUS_UNREADABLE, "directory cannot be read");
+    }
+    # Opening a FIFO blocks, and a device or socket has no contents to scan.
+    if (kind != PHYLAX_KIND_FILE) {
+        return scan_result_not_scanned(result, SCAN_STATUS_SKIPPED, "not a regular file");
+    }
+
+    var size = phylax_file_size(cpath);
+    if (size > config_scan_limit()) {
+        return scan_result_not_scanned(result, SCAN_STATUS_SKIPPED, "larger than the scan size limit");
+    }
+    if (size == 0) {
+        if (phylax_file_is_empty(cpath) == 1) { return 0; }
+        return scan_result_not_scanned(result, SCAN_STATUS_UNREADABLE, "cannot be read");
+    }
+
+    var data = phylax_read_scan_target(cpath);
+    if (data != 0) { return data; }
+    if (is_link == 1) {
+        return scan_result_not_scanned(result, SCAN_STATUS_SKIPPED, "symbolic link, not followed");
+    }
+    return scan_result_not_scanned(result, SCAN_STATUS_UNREADABLE, "cannot be read");
+}
+
 # Run the complete scan pipeline on a single file:
 # 1. Read file data
 # 2. Binary analysis (entropy, magic bytes, etc.)
 # 3. YARA rule matching
 # 4. Severity escalation
-# Returns a ScanResult.
+# Returns a ScanResult. No findings means clean only when its status is SCANNED.
 # `path` is a Str; `rules_path` is a raw argv cstr (see arg_find_option).
 # The two representations are NOT interchangeable — a cstr read as a Str
 # takes the 8 bytes past its NUL as a length. Keep the conversions explicit.
@@ -111,29 +151,16 @@ fn run_scan(path, rules_path) {
     var result = scan_result_new(target);
     var start_time = clock_epoch_secs();
 
-    # Read file data
-    var data = phylax_read_file(cpath);
+    var data = scan_read_target(result, cpath);
     if (data == 0) {
-        var msg = str_cat(str_from("scan: cannot read "), path);
-        sakshi_warn(str_data(msg), str_len(msg));
-        store64(result + 16, 0);
+        if (load64(result + 32) != SCAN_STATUS_SCANNED) {
+            var msg = str_cat(str_from("scan: not scanned: "), path);
+            msg = str_cat(str_cat(msg, str_from(": ")), load64(result + 40));
+            sakshi_warn(str_data(msg), str_len(msg));
+        }
         return result;
     }
     var data_len = str_len(data);
-
-    if (data_len == 0) {
-        store64(result + 16, 0);
-        return result;
-    }
-
-    # Skip oversized files
-    if (data_len > config_scan_limit()) {
-        var msg = str_cat(str_from("scan: skipping oversized file "), path);
-        sakshi_warn(str_data(msg), str_len(msg));
-        store64(result + 16, 0);
-        return result;
-    }
-
     var data_ptr = str_data(data);
 
     # Step 1: Binary analysis findings
@@ -267,31 +294,30 @@ fn parallel_scan(files, nfiles, rules_path) {
     return results;
 }
 
-# Workaround: raw `syscall(SYS_EXIT, N)` in nested if-blocks inside
-# large functions passed 0 instead of N (cc5 register-spill bug).
-# Moving the call to a small helper function fixes it. Now using
-# stdlib's `sys_exit(code)` wrapper, which is itself a one-line
-# helper — preserves the workaround AND makes the path
-# arch-portable (SYS_EXIT = 60 on x86_64, 93 on aarch64).
-fn scan_finish(nfiles, total, highest, threshold, code) {
+# Exit code of a scan or report that could not look at everything it was asked
+# to (the convention of clamscan and grep: 2 is trouble, not a match).
+var SCAN_EXIT_INCOMPLETE = 2;
+
+# The exit code of `phylax scan`: `code` when a finding meets the threshold,
+# otherwise SCAN_EXIT_INCOMPLETE when the scan was `incomplete`, otherwise 0.
+fn scan_exit_code(total, highest, threshold, code, incomplete) {
+    if (total > 0 && severity_gte(highest, threshold)) { return code; }
+    if (incomplete == 1) { return SCAN_EXIT_INCOMPLETE; }
+    return 0;
+}
+
+fn scan_print_summary(nfiles, total, nskipped, nunreadable) {
     str_println(str_from(""));
     str_println(str_cat(str_from("Scan complete: "), str_from_int(nfiles)));
     str_print(str_from(" file(s), "));
     print_int(total);
     str_println(str_from(" finding(s)"));
-    if (total > 0) {
-        if (severity_gte(highest, threshold)) {
-            sys_exit(code);
-        }
-    }
-    return 0;
-}
-
-fn check_and_exit(total, highest, threshold, code) {
-    if (total > 0) {
-        if (severity_gte(highest, threshold)) {
-            sys_exit(code);
-        }
+    if (nskipped + nunreadable > 0) {
+        str_print(str_from("Not scanned: "));
+        print_int(nunreadable);
+        str_print(str_from(" unreadable, "));
+        print_int(nskipped);
+        str_println(str_from(" skipped"));
     }
     return 0;
 }
@@ -332,8 +358,6 @@ fn cmd_scan(paths, rules_path, block_size, do_triage, hoosh_url) {
                 str_print(str_cat(str_from("/"), str_from_int(nfiles)));
                 str_print(str_from("] "));
             }
-            # Reset per-scan allocation counter
-            G_SCAN_ALLOC_TOTAL = 0;
             var path = vec_get(files, i);
             var result = run_scan(path, rules_path);
             vec_push(results, result);
@@ -342,6 +366,8 @@ fn cmd_scan(paths, rules_path, block_size, do_triage, hoosh_url) {
 
     # Process results (always sequential for stable output)
     var nresults = vec_len(results);
+    var nskipped = 0;
+    var nunreadable = 0;
     for (var i = 0; i < nresults; i = i + 1) {
         var result = vec_get(results, i);
         var rpath = load64(load64(result) + 8);  # target.data (file path Str)
@@ -381,17 +407,29 @@ fn cmd_scan(paths, rules_path, block_size, do_triage, hoosh_url) {
                     }
                 }
             }
-        } else {
+        } elif (load64(result + 32) == SCAN_STATUS_SCANNED) {
             str_println(str_cat(str_from("[ok] "), rpath));
+        } else {
+            var label = str_from("[skipped] ");
+            if (load64(result + 32) == SCAN_STATUS_SKIPPED) {
+                nskipped = nskipped + 1;
+            } else {
+                nunreadable = nunreadable + 1;
+                label = str_from("[error] ");
+            }
+            str_println(str_cat(str_cat(str_cat(label, rpath), str_from(": ")), load64(result + 40)));
         }
     }
 
-    # Print summary
-    # Delegate summary + exit to small function (workaround cc5 register spill)
-    # Exit code propagation: globals read as 0 in this function context.
-    # Upstream confirmed not a compiler bug — root cause in phylax code TBD.
-    # See docs/bugs/cc5-register-spill.md + cc5-register-spill-response.md
-    return scan_finish(nfiles, G_TOTAL_FINDINGS, G_HIGHEST_SEVERITY, G_SEVERITY_THRESHOLD, G_EXIT_CODE);
+    # A file with no result was never looked at (a worker thread did not start).
+    var incomplete = scan_results_incomplete(results);
+    if (nresults < nfiles) {
+        nunreadable = nunreadable + (nfiles - nresults);
+        incomplete = 1;
+    }
+
+    scan_print_summary(nfiles, G_TOTAL_FINDINGS, nskipped, nunreadable);
+    return scan_exit_code(G_TOTAL_FINDINGS, G_HIGHEST_SEVERITY, G_SEVERITY_THRESHOLD, G_EXIT_CODE, incomplete);
 }
 
 # ================================================================
@@ -430,6 +468,8 @@ fn cmd_report(path, format, rules_path) {
         }
     }
 
+    # The report says what was not scanned; so does the exit code.
+    if (scan_results_incomplete(results) == 1) { return SCAN_EXIT_INCOMPLETE; }
     return 0;
 }
 
@@ -753,7 +793,7 @@ fn cmd_rules_fetch(url, output_path) {
     }
 
     # Write to file
-    var fd = sys_open(output_path, 577, 420);  # O_WRONLY|O_CREAT|O_TRUNC, 0644
+    var fd = file_open(output_path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
     if (fd < 0) {
         str_println(str_cat(str_from("Error: cannot write to "), str_from(output_path)));
         return 1;
@@ -862,7 +902,7 @@ fn cmd_intel_import(stix_path) {
 
     # Write to file
     var out_path = "phylax-intel.yar";
-    var fd = sys_open(out_path, 577, 420);  # O_WRONLY|O_CREAT|O_TRUNC, 0644
+    var fd = file_open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
     if (fd < 0) {
         str_println(str_from("Error: cannot write phylax-intel.yar"));
         return 1;
@@ -1012,9 +1052,16 @@ fn arg_collect_positional(start_idx) {
 # only because the backend's syscall translator happens to rewrite those four.
 # The listen result was also ignored. Tested in tests/test_cli.tcyr.
 fn daemon_listen(socket_path) {
-    # Remove any stale socket file (sys_unlink composes through unlinkat on
-    # the generic-table arches).
-    sys_unlink(socket_path);
+    #ifdef CYRIUS_TARGET_AGNOS
+    # agnos has no Unix-domain sockets (sys_socket declines AF_UNIX). Refuse here,
+    # before the unlink below deletes whatever is at socket_path for nothing.
+    var am = str_from("phylax: daemon mode is unavailable on AGNOS (no Unix sockets) — use one-shot scan");
+    sakshi_error(str_data(am), str_len(am));
+    return 0 - 1;
+    #endif
+    # Remove any stale socket file (portable wrapper: unlinkat on the
+    # generic-table arches, length-carrying on agnos).
+    xunlink(socket_path);
 
     var fd = sys_socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) { return 0 - 1; }
@@ -1030,6 +1077,19 @@ fn daemon_listen(socket_path) {
     if (sys_bind(fd, addr, 2 + plen + 1) < 0) { sys_close(fd); return 0 - 2; }
     if (sys_listen(fd, 5) < 0) { sys_close(fd); return 0 - 3; }
     return fd;
+}
+
+# The daemon's one-line JSON reply for a ScanResult. "ok" means the file was
+# scanned; anything else is an error with the reason.
+fn daemon_response(result) {
+    var nf = vec_len(load64(result + 8));
+    var resp = str_cat(str_from("{\"findings\":"), str_from_int(nf));
+    if (load64(result + 32) == SCAN_STATUS_SCANNED) {
+        return str_cat(resp, str_from(",\"status\":\"ok\"}\n"));
+    }
+    resp = str_cat(resp, str_from(",\"status\":\"error\",\"error\":"));
+    resp = str_cat(resp, json_v_build(report_json_str(load64(result + 40))));
+    return str_cat(resp, str_from("}\n"));
 }
 
 fn cmd_daemon(socket_path, rules_path) {
@@ -1072,11 +1132,7 @@ fn cmd_daemon(socket_path, rules_path) {
                 # Scan the file
                 var result = run_scan(spath, rules_path);
 
-                # Build JSON response
-                var nf = vec_len(load64(result + 8));
-                var resp = str_cat(str_from("{\"findings\":"), str_from_int(nf));
-                resp = str_cat(resp, str_from(",\"status\":\"ok\"}"));
-                resp = str_cat(resp, str_from("\n"));
+                var resp = daemon_response(result);
 
                 # Send response
                 sys_write(client, str_data(resp), str_len(resp));
@@ -1086,7 +1142,7 @@ fn cmd_daemon(socket_path, rules_path) {
     }
 
     sys_close(fd);  # close server socket
-    sys_unlink(socket_path);  # cleanup socket file (portable wrapper)
+    xunlink(socket_path);  # cleanup socket file (portable wrapper)
     return 0;
 }
 

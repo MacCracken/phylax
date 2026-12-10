@@ -2,6 +2,108 @@
 
 All notable changes to Phylax will be documented in this file.
 
+## [1.3.4] - 2026-12-10
+
+**phylax no longer calls a file clean when it did not scan it, and it runs on
+agnos.** Every file phylax could not read came back as `[ok]` with exit code 0.
+The worst case needed no bad file: after about 200 MB of reading, a running daemon
+answered `{"findings":0,"status":"ok"}` for everything, including a file it had
+flagged before. Quarantine had two similar faults: it could report success while
+the threat stayed in place, and it could destroy a file quarantined earlier. All are
+present in 1.3.3 and fixed here, each with a test that fails without its fix. No
+dependency or toolchain changes.
+
+### Breaking
+
+- **`phylax scan` and `phylax report` exit 2 when the scan is incomplete:** a file or
+  directory could not be read, or nothing at all was scanned. Both exited 0 before.
+  Findings at or above the threshold still win, with `--exit-code` (default 1).
+  *Migration:* a script that treats any non-zero exit as "threat found" should treat
+  2 as "could not check", and should not pass `--exit-code 2`.
+- **The daemon answers `{"findings":0,"status":"error","error":"<reason>"}`** for a
+  path it did not scan. It answered `"status":"ok"` before. *Migration:* check
+  `status`, not only `findings`.
+- **Reports:** `targets_scanned` and `targets_clean` no longer count targets that were
+  not scanned; those are in the new `targets_not_scanned`.
+- **Library:** `ScanResult` has two new fields, `status` and `status_reason`. Build it
+  with `scan_result_new`, and read no findings as clean only when `status` is
+  `SCAN_STATUS_SCANNED`.
+
+### Fixed — files that were never scanned
+
+- **`scan` says what it did not scan.** An unreadable file prints `[error] <path>:
+  <reason>`. A file left out on purpose prints `[skipped]`: over the size limit, not a
+  regular file, or a symlink that is not followed. The summary counts both. A skip
+  beside scanned files does not change the exit code.
+- **The 200 MB read limit no longer stops scanning.** It was meant per scan, but only a
+  scan of one to three files ever reset it. A directory scan, `report`, `watch`, the
+  daemon, the MCP scan tool and quarantine all stopped reading once the process had
+  read 200 MB. It now covers only the files phylax loads for itself (rules, config,
+  STIX); a scan target is limited by its own 100 MB cap. On one machine's
+  `/usr/include` (393 MB), 1.3.3 reported 0 findings and 1.3.4 reports 1.
+- **Reports name unscanned targets** in all three formats. SARIF uses
+  `toolExecutionNotifications`, and `executionSuccessful` is false when the scan was
+  incomplete.
+- **An empty file is clean and an empty directory is nothing.** Both were logged as
+  "cannot read", and an empty directory was counted as a file.
+
+### Fixed — quarantine
+
+- **A symlink is refused.** For a link to a file of 64 KiB or less, quarantine moved the
+  link, left the file it names in place, and reported success.
+- **Two quarantines can no longer take the same name.** An id is the second plus a
+  per-manager counter, so two managers in one second made the same one and the second
+  replaced the first one's file; both reported success. The name is now claimed with
+  an exclusive create first. Twelve concurrent quarantines kept 6 files before and
+  keep all 12 now (five runs).
+
+### Fixed — agnos target
+
+`cyrius build --agnos` failed on five calls with Linux argument counts. Fixing only
+those gave a binary that compiled and was wrong on the agnos kernel.
+
+- **Argument counts:** `sys_stat`, `sys_rename` ×2 and `sys_unlink` ×2 go through the
+  stdlib's portable wrappers (`xstat`, `file_rename`, `xunlink`). agnos path syscalls
+  carry path lengths.
+- **Same argument count, different meaning:** `sys_mkdir(dir, 448)` passed the mode as a
+  path length, and three `sys_open(path, flags, mode)` calls passed the flags as one.
+  Now `xmkdir` and `file_open`.
+- **Files over 64 KiB** could not be read: agnos has no `mmap` of files or anonymous
+  memory, and no `fstat`. They are opened without following a symlink, checked with
+  `fd_kind#111` (agnos 1.57.13+), and read into the heap.
+- **`phylax daemon` refuses before touching the socket path.** agnos has no Unix
+  sockets; the path's file was deleted and then the socket failed.
+- What the stdlib does not bridge is in the new `src/agnos_compat.cyr`, in both bundles.
+  Quarantine needs agnos 1.57.17+, whose `rename` replaces an existing file; on an
+  older kernel it refuses.
+
+### Verified
+
+- Suite 523 → **575 assertions** across 19 files, on x86_64 and aarch64.
+- agnos 1.57.19 in QEMU (OVMF): scans of clean, flagged, unreadable, empty and linked
+  targets on both sides of 64 KiB, with their exit codes; `report`; quarantine of a 4 KB
+  and a 300 KB file and their restore after a reboot, byte-identical, with a clean
+  filesystem. 16 of the 19 test files build for agnos and pass there (418 assertions);
+  the other three test inotify, `fork` and Linux syscall numbers. Not run on hardware.
+- A daemon that has read 270 MB still flags the malicious file it is asked about.
+- `distlib --check` is current, and the bundles now compile for agnos too.
+
+### Known / not fixed
+
+- **Concurrent quarantine managers lose index records.** Each writes its own copy of
+  `index.json`, so the last one wins. The files are all kept, but one without a record
+  cannot be released by id.
+- Nothing in phylax itself calls the quarantine functions: the command has no
+  quarantine subcommand, and the MCP tool `phylax_quarantine` is declared with no
+  handler.
+- A `--rules` file that cannot be read is ignored without a message, and the scan runs
+  with the built-in rules.
+- A symlink to a file of 64 KiB or less is followed and scanned; a larger one is
+  skipped.
+- agnos `stat#33` does not cover FAT / exFAT, so files there are reported unreadable.
+- The quarantine directory is mode 0755 on agnos (its `mkdir` takes no mode); every
+  agnos process is uid 0.
+
 ## [1.3.3] - 2026-11-04
 
 **The config file now does something, and so does `--rules`.** `phylax.toml` /

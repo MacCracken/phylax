@@ -331,6 +331,109 @@ fn test_config_precedence() {
     return 0;
 }
 
+# ----------------------------------------------------------------
+# A target that was not scanned is not reported clean. Until 1.3.4 each of these
+# came back as a result with no findings: `[ok]`, exit 0, counted clean in a
+# report, "status":"ok" from the daemon.
+# ----------------------------------------------------------------
+
+fn scan_status_of(path) {
+    return load64(run_scan(str_from(path), 0) + 32);
+}
+
+fn test_not_scanned_status() {
+    test_group("not_scanned_status");
+    var dir = "/tmp/phylax-test-cli/ns";
+    xmkdir(dir, 448);
+    write_fixture("/tmp/phylax-test-cli/ns/empty.txt", str_from("x"));
+    file_close(file_open("/tmp/phylax-test-cli/ns/empty.txt", O_WRONLY | O_TRUNC, 0));
+    var big = alloc(100000);
+    memset(big, 97, 100000);
+    file_write_all("/tmp/phylax-test-cli/ns/big.txt", big, 100000);
+    xunlink("/tmp/phylax-test-cli/ns/biglink");
+    xunlink("/tmp/phylax-test-cli/ns/dangling");
+    xsymlink("/tmp/phylax-test-cli/ns/big.txt", "/tmp/phylax-test-cli/ns/biglink");
+    xsymlink("/tmp/phylax-test-cli/ns/nowhere", "/tmp/phylax-test-cli/ns/dangling");
+
+    assert_eq(scan_status_of(TMP_PLAIN), SCAN_STATUS_SCANNED, "a readable file is scanned");
+    assert_eq(scan_status_of("/tmp/phylax-test-cli/ns/empty.txt"), SCAN_STATUS_SCANNED, "an empty file is scanned and clean");
+    assert_eq(scan_status_of("/tmp/phylax-test-cli/ns/big.txt"), SCAN_STATUS_SCANNED, "a file over 64 KiB is scanned");
+    assert_eq(scan_status_of("/tmp/phylax-test-cli/ns/absent"), SCAN_STATUS_UNREADABLE, "a missing file is unreadable");
+    assert_eq(scan_status_of(dir), SCAN_STATUS_UNREADABLE, "a directory handed to run_scan is unreadable");
+    assert_eq(scan_status_of("/tmp/phylax-test-cli/ns/biglink"), SCAN_STATUS_SKIPPED, "an unfollowed link is skipped");
+    assert_eq(scan_status_of("/tmp/phylax-test-cli/ns/dangling"), SCAN_STATUS_SKIPPED, "a dangling link is skipped");
+    assert_eq(scan_status_of("/dev/null"), SCAN_STATUS_SKIPPED, "a device is skipped, not opened");
+
+    config_reset();
+    config_apply_toml(str_from("[scan]\nmax_file_size = 1000\n"));
+    assert_eq(scan_status_of("/tmp/phylax-test-cli/ns/big.txt"), SCAN_STATUS_SKIPPED, "a file over max_file_size is skipped");
+    config_reset();
+
+    var r = run_scan(str_from("/tmp/phylax-test-cli/ns/absent"), 0);
+    assert(load64(r + 40) != 0, "an unscanned result says why");
+    assert_eq(load64(run_scan(str_from(TMP_PLAIN), 0) + 40), 0, "a scanned one has no reason");
+    return 0;
+}
+
+# The read budget covers rules and config, not scan targets. Until 1.3.4 a daemon
+# or a scan of four or more files stopped reading after 200 MB and called every
+# later file clean.
+fn test_scan_outlives_read_budget() {
+    test_group("scan_read_budget");
+    G_SCAN_ALLOC_TOTAL = G_SCAN_ALLOC_LIMIT;
+    var r = run_scan(str_from(TMP_EXE), 0);
+    assert_eq(load64(r + 32), SCAN_STATUS_SCANNED, "a spent budget does not stop a scan");
+    assert(vec_len(load64(r + 8)) > 0, "and its findings are still reported");
+    assert_eq(phylax_read_file(TMP_RULE), 0, "the budget still bounds the files phylax loads for itself");
+    G_SCAN_ALLOC_TOTAL = 0;
+    return 0;
+}
+
+fn test_scan_exit_code() {
+    test_group("scan_exit_code");
+    assert_eq(scan_exit_code(0, SEVERITY_INFO, SEVERITY_INFO, 1, 0), 0, "complete, no findings: 0");
+    assert_eq(scan_exit_code(0, SEVERITY_INFO, SEVERITY_INFO, 1, 1), 2, "incomplete, no findings: 2");
+    assert_eq(scan_exit_code(3, SEVERITY_HIGH, SEVERITY_INFO, 7, 1), 7, "findings win over incomplete");
+    assert_eq(scan_exit_code(3, SEVERITY_LOW, SEVERITY_HIGH, 7, 1), 2, "findings under the threshold do not hide it");
+    assert_eq(scan_exit_code(3, SEVERITY_LOW, SEVERITY_HIGH, 7, 0), 0, "findings under the threshold, complete: 0");
+
+    var ok = run_scan(str_from(TMP_PLAIN), 0);
+    var skipped = run_scan(str_from("/dev/null"), 0);
+    var unread = run_scan(str_from("/tmp/phylax-test-cli/ns/absent"), 0);
+    var v = vec_new();
+    assert_eq(scan_results_incomplete(v), 0, "no targets: nothing missed");
+    vec_push(v, skipped);
+    assert_eq(scan_results_incomplete(v), 1, "only a skipped target: nothing was scanned");
+    vec_push(v, ok);
+    assert_eq(scan_results_incomplete(v), 0, "a skip beside a scanned file is complete");
+    vec_push(v, unread);
+    assert_eq(scan_results_incomplete(v), 1, "an unreadable file is always incomplete");
+    return 0;
+}
+
+fn test_daemon_response() {
+    test_group("daemon_response");
+    var ok = daemon_response(run_scan(str_from(TMP_PLAIN), 0));
+    assert(str_eq(ok, str_from("{\"findings\":0,\"status\":\"ok\"}\n")), "a scanned file answers ok, as before");
+    var bad = daemon_response(run_scan(str_from("/tmp/phylax-test-cli/ns/absent"), 0));
+    assert(str_eq(bad, str_from("{\"findings\":0,\"status\":\"error\",\"error\":\"cannot be read\"}\n")),
+      "an unreadable file answers error with the reason");
+    return 0;
+}
+
+# An empty directory has nothing to scan. Until 1.3.4 it was collected as a file.
+fn test_collect_empty_directory() {
+    test_group("collect_empty_directory");
+    xmkdir("/tmp/phylax-test-cli/ns/void", 448);
+    var paths = vec_new();
+    vec_push(paths, "/tmp/phylax-test-cli/ns/void");
+    assert_eq(vec_len(collect_files(paths, 0)), 0, "an empty directory adds no targets");
+    var one = vec_new();
+    vec_push(one, "/tmp/phylax-test-cli/ns/absent");
+    assert_eq(vec_len(collect_files(one, 0)), 1, "a missing path stays a target, to be reported");
+    return 0;
+}
+
 fn main() {
     phylax_init();
     setup_fixtures();
@@ -345,6 +448,11 @@ fn main() {
     test_config_apply_toml();
     test_custom_rules_load_once();
     test_config_precedence();
+    test_not_scanned_status();
+    test_scan_outlives_read_budget();
+    test_scan_exit_code();
+    test_daemon_response();
+    test_collect_empty_directory();
 
     return assert_summary();
 }

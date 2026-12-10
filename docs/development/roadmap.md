@@ -103,6 +103,15 @@
 - Same `str_substr` bug in `ssdeep_compare` / `tlsh_distance` — fixed
 - Suite 483 → **523**, on x86_64 and aarch64; 14 end-to-end config checks
 
+### v1.3.4 — unscanned is not clean; runs on agnos (2026-12-10)
+- **Unread files were reported clean** by `scan`, `report` and the daemon, and after
+  200 MB of reading nothing was read at all. Now `[error]` / `[skipped]`, exit 2, and
+  a daemon error reply
+- **Quarantine:** symlinks refused; names claimed exclusively, so two managers cannot
+  overwrite each other's file
+- **agnos:** builds, and runs on the real kernel (`src/agnos_compat.cyr`)
+- Suite 523 → **575**, on x86_64 and aarch64
+
 ## Backlog
 
 ### v0.9.1 — TAR Support
@@ -173,7 +182,13 @@
 ### CLI rules files beyond `.yar`
 - `--rules` / `rules_path` take `.yar` only; TOML rules load through
   `yara_engine_load_rules_toml` (library API). Dispatch on extension if wanted.
-- `phylax scan` prints `[ok]` for a file it skipped for size, after the warning.
+- An unreadable `--rules` file is ignored without a message; it should stop the scan.
+
+### Quarantine index and callers
+- Concurrent managers overwrite each other's `index.json` (last writer wins), so a kept
+  file can lose its record. Lock the store, re-read, merge, write atomically.
+- Releasing a file replaces whatever is now at its original path.
+- Nothing calls quarantine yet: no CLI subcommand, and the MCP tool has no handler.
 
 ### TOML rule pattern type `regex`
 - The TOML loader treats every pattern type other than `hex` as a literal

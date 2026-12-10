@@ -312,6 +312,57 @@ fn test_report_markdown_null_target() {
       "null target renders as an empty cell");
 }
 
+# ----------------------------------------------------------------
+# Targets that were not scanned: never counted clean, named in every format
+# ----------------------------------------------------------------
+
+fn test_report_not_scanned() {
+    test_group("report_not_scanned");
+    var results = vec_new();
+    vec_push(results, scan_result_new(scan_target_file(str_from("/t/clean.bin"))));
+    var skipped = scan_result_new(scan_target_file(str_from("/t/huge.iso")));
+    scan_result_not_scanned(skipped, SCAN_STATUS_SKIPPED, "larger than the scan size limit");
+    vec_push(results, skipped);
+
+    var partial = json_v_parse(report_render_sarif(report_from_results(str_from("s"), results)));
+    var inv = json_v_arr_get(bayan_json_v_obj_get_by_cstr(
+        json_v_arr_get(bayan_json_v_obj_get_by_cstr(partial, "runs"), 0), "invocations"), 0);
+    assert_eq(json_v_bool(bayan_json_v_obj_get_by_cstr(inv, "executionSuccessful")), 1, "a skip alone keeps the run successful");
+
+    var unread = scan_result_new(scan_target_file(str_from("/t/secret.bin")));
+    scan_result_not_scanned(unread, SCAN_STATUS_UNREADABLE, "cannot be read");
+    vec_push(results, unread);
+    var rep = report_from_results(str_from("s"), results);
+
+    var s = load64(rep + 40);
+    assert_eq(load64(s), 1, "targets_scanned counts only what was scanned");
+    assert_eq(load64(s + 8), 1, "targets_clean leaves out the unscanned");
+    assert_eq(load64(s + 64), 2, "targets_not_scanned = 2");
+
+    var js = json_v_parse(report_render_json(rep));
+    assert_eq(json_v_int(bayan_json_v_obj_get_by_cstr(bayan_json_v_obj_get_by_cstr(js, "summary"), "targets_not_scanned")), 2,
+      "json summary says so");
+    var jr = json_v_arr_get(bayan_json_v_obj_get_by_cstr(js, "results"), 2);
+    assert(str_eq(json_v_str(bayan_json_v_obj_get_by_cstr(jr, "status")), str_from("unreadable")), "json result has a status");
+    assert(str_eq(json_v_str(bayan_json_v_obj_get_by_cstr(jr, "status_reason")), str_from("cannot be read")), "and a reason");
+    var jc = json_v_arr_get(bayan_json_v_obj_get_by_cstr(js, "results"), 0);
+    assert(str_eq(json_v_str(bayan_json_v_obj_get_by_cstr(jc, "status")), str_from("scanned")), "a scanned target says scanned");
+
+    var sf = json_v_parse(report_render_sarif(rep));
+    var run = json_v_arr_get(bayan_json_v_obj_get_by_cstr(sf, "runs"), 0);
+    var inv2 = json_v_arr_get(bayan_json_v_obj_get_by_cstr(run, "invocations"), 0);
+    assert_eq(json_v_bool(bayan_json_v_obj_get_by_cstr(inv2, "executionSuccessful")), 0, "sarif: an unreadable target is not success");
+    var notes = bayan_json_v_obj_get_by_cstr(inv2, "toolExecutionNotifications");
+    assert_eq(json_v_arr_len(notes), 2, "sarif: one notification per unscanned target");
+    assert(str_eq(json_v_str(bayan_json_v_obj_get_by_cstr(json_v_arr_get(notes, 1), "level")), str_from("error")),
+      "sarif: unreadable is an error");
+
+    var md = report_render_markdown(rep);
+    assert(phylax_str_contains(md, str_from("| Not Scanned | 2 |")), "markdown summary row");
+    assert(phylax_str_contains(md, str_from("| /t/secret.bin | unreadable | cannot be read |")), "markdown names the file and why");
+    return 0;
+}
+
 fn main() {
     phylax_init();
 
@@ -330,6 +381,8 @@ fn main() {
     test_report_markdown_findings();
     test_report_markdown_escaping();
     test_report_markdown_null_target();
+
+    test_report_not_scanned();
 
     return assert_summary();
 }

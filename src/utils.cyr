@@ -49,7 +49,7 @@ var LARGE_ALLOC_THRESHOLD = 65536;  # 64KB
 
 fn phylax_alloc(size) {
     if (size >= LARGE_ALLOC_THRESHOLD) {
-        return mmap_anon(size);
+        return phylax_alloc_large(size);
     }
     return alloc(size);
 }
@@ -78,47 +78,65 @@ fn str_to_cstr(s) {
 }
 
 fn phylax_file_size(path) {
-    # stat(path, &statbuf) via stdlib wrapper (x86: direct SYS_STAT;
-    # aarch64: newfstatat(AT_FDCWD, …)). STAT_BUFSZ / STAT_SIZE come
-    # from `lib/syscalls.cyr`'s arch-correct enum.
+    # stat(path, &statbuf) via the stdlib's portable wrapper (x86: direct
+    # SYS_STAT; aarch64: newfstatat(AT_FDCWD, …); agnos: stat#33 with the path
+    # length). STAT_BUFSZ / STAT_SIZE come from `lib/syscalls.cyr`'s per-target
+    # enum — agnos's record is 48 bytes with its own offsets.
     var statbuf[STAT_BUFSZ];  # per-target (cyrius 6.7.2+ accepts a const expression here)
-    var rc = sys_stat(path, &statbuf);
+    var rc = xstat(path, &statbuf);
     if (rc < 0) { return -1; }
     return load64(&statbuf + STAT_SIZE);
 }
 
+# What `path` (a cstr) is after following links: its S_IFMT bits (PHYLAX_KIND_*),
+# or -1 when it cannot be looked at. src/agnos_compat.cyr has the no-follow form.
+fn phylax_file_kind(path) {
+    var statbuf[STAT_BUFSZ];
+    if (xstat(path, &statbuf) < 0) { return -1; }
+    return load64(&statbuf + STAT_MODE) & 0o170000;
+}
+
+# 1 when the regular file `path` opens and has no bytes. A size of 0 does not say
+# so by itself: /proc files report 0 and are not empty, and an empty file may still
+# be unreadable.
+fn phylax_file_is_empty(path) {
+    var byte[8];
+    if (file_read_all(path, &byte, 1) == 0) { return 1; }
+    return 0;
+}
+
+# Read a file phylax loads for itself (rules, config, STIX) into a Str. 0 when it
+# is missing, empty, over the cap, or past the process-wide budget
+# (G_SCAN_ALLOC_LIMIT, src/types.cyr).
 fn phylax_read_file(path) {
     var size = phylax_file_size(path);
     if (size <= 0) { return 0; }
     if (size > PHYLAX_MAX_FILE_SIZE) { return 0; }
-
-    # Per-scan allocation check
     G_SCAN_ALLOC_TOTAL = G_SCAN_ALLOC_TOTAL + size;
     if (G_SCAN_ALLOC_TOTAL > G_SCAN_ALLOC_LIMIT) { return 0; }
+    return phylax_read_sized(path, size);
+}
 
+# Read the one file a scan or a quarantine is about into a Str, or 0. Outside the
+# process-wide budget, so a long-running process keeps scanning.
+fn phylax_read_scan_target(path) {
+    var size = phylax_file_size(path);
+    if (size <= 0) { return 0; }
+    if (size > PHYLAX_MAX_FILE_SIZE) { return 0; }
+    return phylax_read_sized(path, size);
+}
+
+fn phylax_read_sized(path, size) {
     if (size > PHYLAX_MMAP_THRESHOLD) {
-        # mmap path with O_NOFOLLOW — reject symlinks, zero-copy
-        var fd = sys_open(path, O_RDONLY | O_NOFOLLOW, 0);
+        # Large file: O_NOFOLLOW rejects a symlink, then the open fd must be a
+        # regular file. Mapped on Linux, read into the heap on agnos — see
+        # src/agnos_compat.cyr.
+        var fd = file_open(path, O_RDONLY | O_NOFOLLOW, 0);
         if (fd < 0) { return 0; }
-        # fstat to verify it's a regular file: S_ISREG, (mode & S_IFMT) == S_IFREG.
-        # ⚠ Cyrius octal is `0o`-prefixed. A C-style leading zero is DECIMAL --
-        # `0100000` is one hundred thousand, not S_IFREG (32768) -- so until
-        # 1.2.8 this test read `(mode & 170000) != 100000`, which no file mode
-        # satisfies: every file over PHYLAX_MMAP_THRESHOLD (64 KiB) was refused
-        # as "not a regular file" and the scanner, quarantine, rules/STIX/config
-        # loaders and the MCP scan tool all silently skipped it. Present since
-        # the 0.9 port. Regression-tested in tests/test_utils.tcyr.
-        var statbuf[STAT_BUFSZ];  # per-target (cyrius 6.7.2+ accepts a const expression here)
-        var frc = sys_fstat(fd, &statbuf);
-        if (frc < 0) { sys_close(fd); return 0; }
-        # load64 also picks up st_uid in the high half on x86_64; S_IFMT masks it off.
-        var mode = load64(&statbuf + STAT_MODE);
-        if ((mode & 0o170000) != 0o100000) { sys_close(fd); return 0; }  # not regular file
-        var addr = mmap_file_ro(fd, size);
+        if (phylax_fd_is_regular(fd) == 0) { file_close(fd); return 0; }
+        var contents = phylax_fd_contents(fd, size);
         file_close(fd);
-        if (addr == 0) { return 0; }
-        # Return a Str pointing directly into the mmap region
-        return str_new(addr, size);
+        return contents;
     }
 
     # Small file — phylax_alloc + read (mmap for large, heap for small)

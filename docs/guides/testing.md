@@ -42,9 +42,9 @@ belong there.
 | `test_ssdeep.tcyr` | ssdeep | Empty, single byte, determinism |
 | `test_tlsh.tcyr` | tlsh | Too-short, varied data, determinism, identical distance |
 | `test_utils.tcyr` | memmem, hex | Found / not-found / empty needle; encode basic + empty |
-| `test_report.tcyr` | report_summary, report_json_*, report_sarif_*, report_markdown_* | Summary accounting, and each renderer separately — JSON/SARIF output is parsed back with `json_v_parse` and walked field by field, plus metacharacter round-trips, markdown pipe escaping and null-`ScanTarget.data` handling |
-| `test_cli.tcyr` | rules_validate, collect_files, run_scan_target, run_scan_rules, path_extension | The argv-cstr → `Str` boundary: `cmd_rules_validate` over valid / unreadable / rule-less / mixed batches, `collect_files`, `run_scan` target typing through all three renderers, `--rules` edge cases, `--extensions` matching |
-| `test_quarantine.tcyr` | quarantine_id, quarantine_roundtrip, quarantine_release, quarantine_missing | Id validation + generation, index save→reload round-trip, release-by-id with traversal/unknown-id rejection, missing source |
+| `test_report.tcyr` | report_summary, report_json_*, report_sarif_*, report_markdown_*, report_not_scanned | Summary accounting, and each renderer separately — JSON/SARIF output is parsed back with `json_v_parse` and walked field by field, plus metacharacter round-trips, markdown pipe escaping and null-`ScanTarget.data` handling |
+| `test_cli.tcyr` | rules_validate, collect_files, run_scan_target, run_scan_rules, path_extension, not_scanned_status, scan_read_budget, scan_exit_code, daemon_response, collect_empty_directory | The argv-cstr → `Str` boundary: `cmd_rules_validate` over valid / unreadable / rule-less / mixed batches, `collect_files`, `run_scan` target typing through all three renderers, `--rules` edge cases, `--extensions` matching; unscanned targets never reported clean, and the exit code and daemon reply that say so |
+| `test_quarantine.tcyr` | quarantine_id, quarantine_roundtrip, quarantine_release, quarantine_missing, quarantine_symlink, quarantine_collision, quarantine_no_store | Id validation + generation, index save→reload round-trip, release-by-id with traversal/unknown-id rejection, missing source, symlink refusal, two managers claiming one name |
 | `test_integration.tcyr` | fingerprint, baseline, timestamp, config, scan_pipeline | Cross-module paths |
 | `phylax-core.tcyr` | core_* | `[lib.core]` compiles standalone and its primitives behave |
 

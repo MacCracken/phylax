@@ -9,7 +9,7 @@
 var VERSION = 0;
 
 fn _init_version() {
-    VERSION = str_from("1.3.3");
+    VERSION = str_from("1.3.4");
 }
 
 # ================================================================
@@ -43,7 +43,12 @@ var AF_UNIX = 1;
 # write-to-temp-then-rename save) while both dist bundles exported 266.
 var WATCH_MASK = 394;  # 0x18A = IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE
 
-# Per-scan allocation tracking
+# Bytes phylax_read_file has read in this process, and their limit. This covers
+# the files phylax loads for itself (rules, config, STIX). ⚠ Until 1.3.4 scan
+# targets counted too, and only a scan of one to three files ever reset the total:
+# a larger scan, a report, the watcher or the daemon stopped reading anything after
+# 200 MB and reported every later file clean. Scan targets are now read by
+# phylax_read_scan_target, one file of at most PHYLAX_MAX_FILE_SIZE per scan.
 var G_SCAN_ALLOC_TOTAL = 0;
 var G_SCAN_ALLOC_LIMIT = 209715200;  # 200 MB per scan
 
@@ -288,15 +293,51 @@ struct ScanResult {
     findings;         # Vec of ThreatFinding ptrs
     scan_duration_ms; # i64 milliseconds
     scanner_version;  # Str
+    status;           # SCAN_STATUS_* — no findings means clean only when SCANNED
+    status_reason;    # Str — why it was not scanned (0 when it was)
 }
 
+var SCAN_STATUS_SCANNED    = 0;
+var SCAN_STATUS_SKIPPED    = 1;  # left out on purpose: too large, not a file, an unfollowed link
+var SCAN_STATUS_UNREADABLE = 2;  # phylax tried and could not read it
+
 fn scan_result_new(target) {
-    var r = alloc(32);
+    var r = alloc(48);
     store64(r, target);
     store64(r + 8, vec_new());
     store64(r + 16, 0);
     store64(r + 24, VERSION);
+    store64(r + 32, SCAN_STATUS_SCANNED);
+    store64(r + 40, 0);
     return r;
+}
+
+# Mark `r` as not scanned. `reason` is a cstr. Returns 0.
+fn scan_result_not_scanned(r, status, reason) {
+    store64(r + 32, status);
+    store64(r + 40, str_from(reason));
+    return 0;
+}
+
+fn scan_status_name(status) {
+    if (status == SCAN_STATUS_SCANNED) { return str_from("scanned"); }
+    if (status == SCAN_STATUS_SKIPPED) { return str_from("skipped"); }
+    return str_from("unreadable");
+}
+
+# 1 when `results` (a Vec of ScanResult) cannot vouch for what was asked: a
+# target could not be read, or there were targets and none was scanned.
+fn scan_results_incomplete(results) {
+    var n = vec_len(results);
+    if (n == 0) { return 0; }
+    var scanned = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        var status = load64(vec_get(results, i) + 32);
+        if (status == SCAN_STATUS_UNREADABLE) { return 1; }
+        if (status == SCAN_STATUS_SCANNED) { scanned = scanned + 1; }
+    }
+    if (scanned == 0) { return 1; }
+    return 0;
 }
 
 fn scan_result_highest_severity(r) {

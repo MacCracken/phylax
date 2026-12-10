@@ -19,9 +19,9 @@ fn q_write(path, content) {
 }
 
 fn q_setup() {
-    sys_mkdir(Q_ROOT, 448);
+    xmkdir(Q_ROOT, 448);
     # Start from a clean store so a rerun does not inherit a stale index.
-    sys_unlink(Q_INDEX);
+    xunlink(Q_INDEX);
     q_write(Q_SOURCE, str_from("malicious payload\n"));
     return 0;
 }
@@ -141,6 +141,57 @@ fn test_quarantine_missing_source() {
     assert_eq(quarantine_count(mgr), before, "no entry recorded for a missing file");
 }
 
+# ----------------------------------------------------------------
+# A symlink is refused. rename moves the link, not the file it names: until 1.3.4
+# a link to a file of 64 KiB or less was "quarantined" with the threat left behind.
+# ----------------------------------------------------------------
+
+fn test_quarantine_symlink() {
+    test_group("quarantine_symlink");
+    q_setup();
+    var link = "/tmp/phylax-test-quarantine/link.bin";
+    xunlink(link);
+    assert_eq(xsymlink(Q_SOURCE, link), 0, "symlink created");
+    var mgr = quarantine_new(str_from(Q_STORE));
+    var entry = quarantine_file(mgr, str_from(link), str_from("link"));
+    assert_eq(entry, 0, "quarantining a symlink is refused");
+    assert_eq(quarantine_count(mgr), 0, "and nothing is recorded");
+    assert_eq(phylax_lstat_kind(link), PHYLAX_KIND_LINK, "the link is still there");
+    assert(phylax_file_size(Q_SOURCE) > 0, "so is the file it names");
+    xunlink(link);
+}
+
+# ----------------------------------------------------------------
+# Two managers in one second make the same id. Until 1.3.4 the second rename
+# replaced the first one's quarantined file, and both reported success.
+# ----------------------------------------------------------------
+
+fn test_quarantine_name_collision() {
+    test_group("quarantine_collision");
+    q_setup();
+    var second = "/tmp/phylax-test-quarantine/second.bin";
+    q_write(second, str_from("a different payload, longer\n"));
+    var m1 = quarantine_new(str_from(Q_STORE));
+    var m2 = quarantine_new(str_from(Q_STORE));
+    # Both loaded the same empty index, so both start from counter 1.
+    var e1 = quarantine_file(m1, str_from(Q_SOURCE), str_from("one"));
+    var e2 = quarantine_file(m2, str_from(second), str_from("two"));
+    assert(e1 != 0, "first manager quarantined its file");
+    assert(e2 != 0, "second manager quarantined its file");
+    assert_eq(str_eq(load64(e1), load64(e2)), 0, "under different names");
+    assert_eq(phylax_file_size(str_to_cstr(load64(e1 + 16))), 18, "the first file is intact");
+    assert_eq(phylax_file_size(str_to_cstr(load64(e2 + 16))), 28, "and so is the second");
+}
+
+# With no directory to move into, the file stays where it is.
+fn test_quarantine_unwritable_store() {
+    test_group("quarantine_no_store");
+    q_setup();
+    var mgr = quarantine_new(str_from("/tmp/phylax-test-quarantine/no/such/store"));
+    assert_eq(quarantine_file(mgr, str_from(Q_SOURCE), str_from("x")), 0, "no quarantine directory: refused");
+    assert(phylax_file_size(Q_SOURCE) > 0, "and the file stays where it was");
+}
+
 fn main() {
     phylax_init();
 
@@ -148,6 +199,9 @@ fn main() {
     test_quarantine_roundtrip();
     test_quarantine_release();
     test_quarantine_missing_source();
+    test_quarantine_symlink();
+    test_quarantine_name_collision();
+    test_quarantine_unwritable_store();
 
     return assert_summary();
 }

@@ -84,10 +84,10 @@ File Path
     │
     ▼
 ┌─────────────────┐
-│ phylax_read_file │ ← mmap (>64KB) or alloc+read (<64KB)
-│ O_NOFOLLOW       │ ← symlink rejection
+│ scan_read_target │ ← not read: marked skipped or unreadable, never clean
+│ O_NOFOLLOW       │ ← symlink rejection (>64KB)
 │ fstat            │ ← regular file check
-│ alloc limit      │ ← 200MB per-scan cap
+│ mmap / read      │ ← mmap (>64KB) or alloc+read; 100MB per file
 └────────┬────────┘
          │
          ▼
@@ -161,18 +161,19 @@ from the stdlib only — phylax defines none (CHANGELOG 1.3.0).
 - **Heap**: Cyrius bump allocator (~21MB) for small objects (<64KB)
 - **mmap**: `mmap_anon` for large allocations (≥64KB) — OS virtual memory
 - **mmap I/O**: `mmap_file_ro` for files >64KB — zero-copy scanning
-- **Per-scan limit**: 200MB total allocation cap per file
+- **Own files**: 200MB total for the rules, config and STIX files a process loads; scan targets are outside it
 - **YARA engine**: Global singleton, created once, reused across all scans
 
 ## Security Hardening
 
 | Layer | Mechanism |
 |-------|-----------|
-| File open | `O_NOFOLLOW` rejects symlinks |
+| File open | `O_NOFOLLOW` rejects symlinks to files over 64KB |
 | File verify | `fstat` confirms regular file |
-| Size limits | 100MB file cap, 200MB alloc cap |
+| Size limits | 100MB per file; 200MB total for phylax's own files |
 | Archive bombs | Depth 3, 1024 entries, 100MB expand |
 | Path traversal | Quarantine ID validation, agent ID validation |
+| Quarantine | Regular files only; names claimed with an exclusive create |
 | Pattern DoS | 4096 max match offsets |
 | PE/ELF caps | 96 sections (PE), 1024 sections (ELF), 4096 symbols |
 | Daemon | Single-threaded, per-connection isolation |

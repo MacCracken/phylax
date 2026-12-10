@@ -11,6 +11,7 @@ struct ReportSummary {
     medium_count;          # i64
     low_count;             # i64
     info_count;            # i64
+    targets_not_scanned;   # i64 — skipped or unreadable; in none of the counts above
 }
 
 struct ThreatReport {
@@ -27,7 +28,7 @@ struct ThreatReport {
 # ================================================================
 
 fn report_summary_new() {
-    var s = alloc(64);
+    var s = alloc(72);
     store64(s, 0);
     store64(s + 8, 0);
     store64(s + 16, 0);
@@ -36,6 +37,7 @@ fn report_summary_new() {
     store64(s + 40, 0);
     store64(s + 48, 0);
     store64(s + 56, 0);
+    store64(s + 64, 0);
     return s;
 }
 
@@ -53,15 +55,21 @@ fn report_from_results(session_id, results) {
     var total = 0;
     var nresults = vec_len(results);
 
-    store64(summary, nresults);
-
     for (var i = 0; i < nresults; i = i + 1) {
         var r = vec_get(results, i);
         var nfindings = vec_len(load64(r + 8));
         total = total + nfindings;
 
+        if (load64(r + 32) == SCAN_STATUS_SCANNED) {
+            store64(summary, load64(summary) + 1);
+        } else {
+            store64(summary + 64, load64(summary + 64) + 1);
+        }
+
         if (nfindings == 0) {
-            store64(summary + 8, load64(summary + 8) + 1);
+            if (load64(r + 32) == SCAN_STATUS_SCANNED) {
+                store64(summary + 8, load64(summary + 8) + 1);
+            }
         } else {
             store64(summary + 16, load64(summary + 16) + 1);
         }
@@ -140,6 +148,7 @@ fn report_render_json(report) {
     json_v_obj_set(sm, str_from("medium"), json_v_int_new(load64(s + 40)));
     json_v_obj_set(sm, str_from("low"), json_v_int_new(load64(s + 48)));
     json_v_obj_set(sm, str_from("info"), json_v_int_new(load64(s + 56)));
+    json_v_obj_set(sm, str_from("targets_not_scanned"), json_v_int_new(load64(s + 64)));
     json_v_obj_set(root, str_from("summary"), sm);
 
     # Results array
@@ -150,6 +159,10 @@ fn report_render_json(report) {
         var rm = json_v_obj_new();
         json_v_obj_set(rm, str_from("target"), report_json_str(load64(load64(r) + 8)));
         json_v_obj_set(rm, str_from("scan_duration_ms"), json_v_int_new(load64(r + 16)));
+        json_v_obj_set(rm, str_from("status"), json_v_str_new(scan_status_name(load64(r + 32))));
+        if (load64(r + 32) != SCAN_STATUS_SCANNED) {
+            json_v_obj_set(rm, str_from("status_reason"), report_json_str(load64(r + 40)));
+        }
 
         var findings_arr = json_v_arr_new();
         var nf = vec_len(load64(r + 8));
@@ -244,6 +257,8 @@ fn report_render_markdown(report) {
     str_builder_add_int(sb, load64(s));
     str_builder_add_cstr(sb, " |\n| Clean | ");
     str_builder_add_int(sb, load64(s + 8));
+    str_builder_add_cstr(sb, " |\n| Not Scanned | ");
+    str_builder_add_int(sb, load64(s + 64));
     str_builder_add_cstr(sb, " |\n| With Findings | ");
     str_builder_add_int(sb, load64(s + 16));
     str_builder_add_cstr(sb, " |\n| Critical | ");
@@ -279,6 +294,22 @@ fn report_render_markdown(report) {
         }
     }
 
+    if (load64(s + 64) > 0) {
+        str_builder_add_cstr(sb, "\n## Not Scanned\n\n");
+        str_builder_add_cstr(sb, "| Target | Status | Reason |\n");
+        str_builder_add_cstr(sb, "|--------|--------|--------|\n");
+        for (var i = 0; i < nresults; i = i + 1) {
+            var r = vec_get(load64(report + 24), i);
+            if (load64(r + 32) != SCAN_STATUS_SCANNED) {
+                str_builder_add_byte(sb, 0x7C);
+                md_cell(sb, load64(load64(r) + 8));
+                md_cell(sb, scan_status_name(load64(r + 32)));
+                md_cell(sb, load64(r + 40));
+                str_builder_add_byte(sb, 0x0A);
+            }
+        }
+    }
+
     return str_builder_build(sb);
 }
 
@@ -302,6 +333,43 @@ fn sarif_rfc3339(ts) {
     store8(buf + 10, 0x54);  # 'T'
     store8(buf + 19, 0x5A);  # 'Z'
     return str_new(buf, 20);
+}
+
+# A SARIF `locations` array naming the one file `path` (a Str).
+fn sarif_locations(path) {
+    var locations = json_v_arr_new();
+    var loc = json_v_obj_new();
+    var phys = json_v_obj_new();
+    var artifact = json_v_obj_new();
+    json_v_obj_set(artifact, str_from("uri"), report_json_str(path));
+    json_v_obj_set(phys, str_from("artifactLocation"), artifact);
+    json_v_obj_set(loc, str_from("physicalLocation"), phys);
+    json_v_arr_push(locations, loc);
+    return locations;
+}
+
+# The invocation's `toolExecutionNotifications`: one per target that was not
+# scanned, an error when it was unreadable and a warning when it was skipped.
+fn sarif_not_scanned(results) {
+    var notes = json_v_arr_new();
+    var n = vec_len(results);
+    for (var i = 0; i < n; i = i + 1) {
+        var r = vec_get(results, i);
+        var status = load64(r + 32);
+        if (status != SCAN_STATUS_SCANNED) {
+            var level = str_from("warning");
+            if (status == SCAN_STATUS_UNREADABLE) { level = str_from("error"); }
+            var msg = json_v_obj_new();
+            var text = str_cat(str_from("not scanned: "), report_str_or_empty(load64(r + 40)));
+            json_v_obj_set(msg, str_from("text"), json_v_str_new(text));
+            var note = json_v_obj_new();
+            json_v_obj_set(note, str_from("level"), json_v_str_new(level));
+            json_v_obj_set(note, str_from("message"), msg);
+            json_v_obj_set(note, str_from("locations"), sarif_locations(load64(load64(r) + 8)));
+            json_v_arr_push(notes, note);
+        }
+    }
+    return notes;
 }
 
 fn report_render_sarif(report) {
@@ -349,15 +417,7 @@ fn report_render_sarif(report) {
             json_v_obj_set(sr, str_from("message"), msg);
 
             # Location — physical location with artifact URI
-            var locations = json_v_arr_new();
-            var loc = json_v_obj_new();
-            var phys = json_v_obj_new();
-            var artifact = json_v_obj_new();
-            json_v_obj_set(artifact, str_from("uri"), report_json_str(load64(load64(r) + 8)));
-            json_v_obj_set(phys, str_from("artifactLocation"), artifact);
-            json_v_obj_set(loc, str_from("physicalLocation"), phys);
-            json_v_arr_push(locations, loc);
-            json_v_obj_set(sr, str_from("locations"), locations);
+            json_v_obj_set(sr, str_from("locations"), sarif_locations(load64(load64(r) + 8)));
 
             # Properties — extra metadata
             var props = json_v_obj_new();
@@ -375,8 +435,12 @@ fn report_render_sarif(report) {
     # Invocation
     var invocations = json_v_arr_new();
     var inv = json_v_obj_new();
-    json_v_obj_set(inv, str_from("executionSuccessful"), json_v_bool_new(1));
+    var complete = 1 - scan_results_incomplete(load64(report + 24));
+    json_v_obj_set(inv, str_from("executionSuccessful"), json_v_bool_new(complete));
     json_v_obj_set(inv, str_from("startTimeUtc"), json_v_str_new(sarif_rfc3339(load64(report + 8))));
+    if (load64(load64(report + 40) + 64) > 0) {
+        json_v_obj_set(inv, str_from("toolExecutionNotifications"), sarif_not_scanned(load64(report + 24)));
+    }
     json_v_arr_push(invocations, inv);
     json_v_obj_set(run, str_from("invocations"), invocations);
 
