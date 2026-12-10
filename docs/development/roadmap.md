@@ -112,6 +112,14 @@
 - **agnos:** builds, and runs on the real kernel (`src/agnos_compat.cyr`)
 - Suite 523 → **575**, on x86_64 and aarch64
 
+### v1.3.5 — requested rules always apply; quarantine index locked (2026-12-10)
+- **`--rules` raced the worker threads:** scans of four or more files reported matches as
+  `[ok]` in 297 of 300 runs. Rules now load first, and an unreadable rules file stops the
+  command
+- **Quarantine index:** changed under a lock, re-read and replaced atomically; concurrent
+  managers keep every record, and a move that cannot be recorded is undone
+- Suite 575 → **607**, on x86_64 and aarch64
+
 ## Backlog
 
 ### v0.9.1 — TAR Support
@@ -182,11 +190,10 @@
 ### CLI rules files beyond `.yar`
 - `--rules` / `rules_path` take `.yar` only; TOML rules load through
   `yara_engine_load_rules_toml` (library API). Dispatch on extension if wanted.
-- An unreadable `--rules` file is ignored without a message; it should stop the scan.
+- The `.yar` parser does not report syntax errors: `rules validate` prints `[OK]` for
+  `rule Bad { strings: $a = condition: }}}`, and a scan loads what is left of the rule.
 
-### Quarantine index and callers
-- Concurrent managers overwrite each other's `index.json` (last writer wins), so a kept
-  file can lose its record. Lock the store, re-read, merge, write atomically.
+### Quarantine callers
 - Releasing a file replaces whatever is now at its original path.
 - Nothing calls quarantine yet: no CLI subcommand, and the MCP tool has no handler.
 

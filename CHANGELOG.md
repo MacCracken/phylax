@@ -2,6 +2,66 @@
 
 All notable changes to Phylax will be documented in this file.
 
+## [1.3.5] - 2026-12-10
+
+**Rules you ask for are always applied, and quarantine never loses a record.** A scan
+of four or more files with `--rules` almost always missed some matches: the worker
+threads started before the rules had loaded, and the files they scanned first came
+back `[ok]`. Over 300 runs on 16 files, 1.3.4 got the right answer 3 times and 1.3.5
+gets it 300 times. A rules file that could not be read was ignored without a word.
+Both are present since `--rules` started working in 1.3.3. No dependency or toolchain
+changes.
+
+### Breaking
+
+- **A rules file that cannot be read stops the command**, whether it comes from
+  `--rules` or `[scan] rules_path`. `scan` and `report` exit 2; `watch`, `daemon` and
+  `rules list` exit 1. They ran with the built-in rules before. *Migration:* fix or
+  remove the path.
+- **Library:** `quarantine_file` and `quarantine_release` refuse when `index.json` is
+  damaged; the next quarantine used to replace it. *Migration:* move the damaged file
+  aside.
+
+### Fixed — rules
+
+- **Rules load before any scanning starts**, once, in every command that scans. The
+  race could also load a rules file twice and count its matches double.
+- **A failed load is not remembered as done**, and `run_scan` called with an unreadable
+  rules file returns `SCAN_STATUS_UNREADABLE`, never a clean result.
+- A readable file with no rules in it gives a warning.
+
+### Fixed — quarantine index
+
+- **Managers no longer overwrite each other's records.** Each wrote out its own copy of
+  `index.json`, so with several at once the last one won, and the other files stayed in
+  the store with nothing saying where they came from. Every change now takes a lock
+  (`.lock` in the store), re-reads the index, and writes the result. Twelve concurrent
+  quarantines recorded 3 to 8 files before and record all 12 now (five runs).
+- **The index is replaced atomically**, so a crash or a full disk cannot leave half of
+  one.
+- **A move that cannot be recorded is undone**, in both directions. The result of
+  writing the index used to be ignored.
+
+### Verified
+
+- Suite 575 → **607 assertions** across 19 files, on x86_64 and aarch64.
+- Stress: 40 quarantines, 20 releases and 60 listings at once over 40 files, 40 rounds.
+  Every stored file had a record, and every file kept its contents. With the lock taken
+  out, a run loses files.
+- agnos 1.57.19 in QEMU (OVMF): `--rules` with a good and a missing file, quarantine and
+  restore after a reboot, and 64 quarantines from groups of eight processes on 4 cores,
+  all recorded and byte-identical. 16 of the 19 test files build for agnos and pass
+  there (435 assertions). Not run on hardware.
+
+### Known / not fixed
+
+- Releasing a file replaces whatever is now at its original path.
+- Nothing in phylax itself calls the quarantine functions: the command has no
+  quarantine subcommand, and the MCP tool `phylax_quarantine` is declared with no
+  handler.
+- The `.yar` parser does not report syntax errors. `phylax rules validate` calls a
+  malformed rule valid, and a scan loads whatever is left of it.
+
 ## [1.3.4] - 2026-12-10
 
 **phylax no longer calls a file clean when it did not scan it, and it runs on

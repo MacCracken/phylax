@@ -181,6 +181,43 @@ fn test_quarantine_name_collision() {
     assert_eq(str_eq(load64(e1), load64(e2)), 0, "under different names");
     assert_eq(phylax_file_size(str_to_cstr(load64(e1 + 16))), 18, "the first file is intact");
     assert_eq(phylax_file_size(str_to_cstr(load64(e2 + 16))), 28, "and so is the second");
+
+    # Until 1.3.5 each manager wrote out only its own entries, so the second one
+    # dropped the first one's record and that file could not be released.
+    assert_eq(quarantine_count(m2), 2, "the second manager picked up the first one's entry");
+    assert_eq(quarantine_count(quarantine_new(str_from(Q_STORE))), 2, "the index holds both");
+    assert_eq(quarantine_release(m1, load64(e2)), 1, "the first can release what the second quarantined");
+    assert_eq(quarantine_release(m2, load64(e1)), 1, "and the other way round");
+    assert_eq(phylax_file_size(Q_SOURCE), 18, "the first file is back");
+    assert_eq(phylax_file_size(second), 28, "and the second");
+    assert_eq(quarantine_count(quarantine_new(str_from(Q_STORE))), 0, "the index is empty again");
+}
+
+# ----------------------------------------------------------------
+# A damaged index is never overwritten: its records are all that says where the
+# quarantined files belong. Until 1.3.5 the next quarantine replaced it.
+# ----------------------------------------------------------------
+
+fn damaged_index_kept(text, what) {
+    q_setup();
+    q_write(Q_INDEX, str_from(text));
+    var mgr = quarantine_new(str_from(Q_STORE));
+    assert_eq(quarantine_file(mgr, str_from(Q_SOURCE), str_from("x")), 0, what);
+    assert(phylax_file_size(Q_SOURCE) > 0, "the file stays where it was");
+    assert(str_eq(phylax_read_scan_target(Q_INDEX), str_from(text)), "and the index is untouched");
+    return 0;
+}
+
+fn test_quarantine_damaged_index() {
+    test_group("quarantine_damaged_index");
+    damaged_index_kept("[{\"id\":\"1-1\",\"original_pa", "a truncated index: refused");
+    damaged_index_kept("{}", "an index that is not an array: refused");
+    damaged_index_kept("[{\"reason\":\"no id\"}]", "a record without its id: refused");
+    # An empty file holds no records to lose.
+    q_setup();
+    file_close(file_open(Q_INDEX, O_WRONLY | O_CREAT | O_TRUNC, 0o600));
+    var mgr = quarantine_new(str_from(Q_STORE));
+    assert(quarantine_file(mgr, str_from(Q_SOURCE), str_from("x")) != 0, "an empty index counts as none");
 }
 
 # With no directory to move into, the file stays where it is.
@@ -202,6 +239,7 @@ fn main() {
     test_quarantine_symlink();
     test_quarantine_name_collision();
     test_quarantine_unwritable_store();
+    test_quarantine_damaged_index();
 
     return assert_summary();
 }

@@ -43,7 +43,7 @@ an explicit `include "lib/X.cyr"` in that module (see the `lib/math.cyr` include
 at the top of `src/analyze.cyr`), or distlib refuses and writes no sidecar.
 
 The test suite is split per-module under `tests/test_*.tcyr` (18 files, plus
-`tests/phylax-core.tcyr`; 575 assertions total as of 1.3.4, on x86_64 AND aarch64) so a
+`tests/phylax-core.tcyr`; 607 assertions total as of 1.3.5, on x86_64 AND aarch64) so a
 crash in one module doesn't poison the rest of the run. Add a new module's tests as
 `tests/test_<module>.tcyr`; CI picks up `tests/*.tcyr` automatically.
 
@@ -106,6 +106,10 @@ daimon (scan integration), aegis (quarantine), t-ron (output scanning complement
 - **No findings is not clean.** Read `ScanResult.status` first: only `SCAN_STATUS_SCANNED` with no
   findings is clean. Anything that gives up on a target calls `scan_result_not_scanned` with the
   reason. Until 1.3.4 unread files were `[ok]`, exit 0, and `"status":"ok"` from the daemon.
+- **Build shared state before the threads.** A command that scans calls `rules_ready` first; the
+  engine and its rules are read-only after that. Until 1.3.5 the first worker built them while the
+  others scanned without them.
+- **Change the quarantine store only under `quarantine_lock`**, which also re-reads the index.
 - **bayan lookups: say the key type.** Call `bayan_toml_get_by_cstr(pairs, "key")` /
   `bayan_json_get_by_cstr` / `bayan_json_v_obj_get_by_cstr` with a literal, or the `_by_str` form
   with a Str — never the bare legacy `toml_get` / `json_get` aliases. `toml_get` always took a cstr
@@ -141,7 +145,7 @@ src/lib_core.cyr      — detection-only include list, matches [lib.core] profil
 src/<module>.cyr      — 18 modules (types, agnos_compat, utils, analyze, strings, script, hashing,
                         pe, elf, archive, yara, queue, quarantine, report,
                         integration, cli)
-tests/test_*.tcyr     — per-module test files (18 files + phylax-core, 575 assertions)
+tests/test_*.tcyr     — per-module test files (18 files + phylax-core, 607 assertions)
 tests/phylax-core.tcyr — [lib.core] smoke test (proves core compiles standalone)
 tests/phylax.bcyr     — full benchmarks
 tests/phylax-core.bcyr — [lib.core] benchmarks

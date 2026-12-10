@@ -38,6 +38,7 @@ phylax scan [OPTIONS] <PATHS...>
 - A symlink to a file of 64 KiB or less is followed; a larger one is `[skipped]`
 - FIFOs, sockets and devices are `[skipped]`, never opened
 - A file or directory that cannot be read is `[error]` and makes the exit code 2
+- A rules file that cannot be read, from `--rules` or the config, stops the command before it scans
 
 **Output lines:**
 
@@ -64,7 +65,7 @@ phylax scan [OPTIONS] <PATHS...>
 | 0 | Scan complete, no findings at or above threshold |
 | 1 (default) | Findings at or above severity threshold |
 | N | Custom exit code via `--exit-code` |
-| 2 | Incomplete: something could not be read, or nothing was scanned (since 1.3.4) |
+| 2 | Incomplete: something could not be read, including the rules file (since 1.3.5), or nothing was scanned (since 1.3.4) |
 
 Findings win over an incomplete scan. Avoid `--exit-code 2`: it makes the two
 indistinguishable.

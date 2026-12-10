@@ -63,7 +63,9 @@ fn collect_files_recurse(files, path, max_size) {
 var G_LOADED_RULES = 0;
 
 # Add the .yar rules in `rules_path` (a cstr, or 0) to `engine` once per
-# process. Returns the number of rules added this call (0 when already loaded).
+# process. Returns the number of rules added this call (0 when already loaded), or
+# -1 when the file cannot be read: the caller must not go on without the rules it
+# was asked to use.
 #
 # ⚠ Until 1.3.3 run_scan read and added the file on EVERY call, and the engine
 # is a process-wide singleton, so in a directory scan file k carried k copies
@@ -79,17 +81,40 @@ fn load_custom_rules_once(engine, rules_path) {
     for (var i = 0; i < nl; i = i + 1) {
         if (streq(vec_get(G_LOADED_RULES, i), rules_path) == 1) { return 0; }
     }
-    vec_push(G_LOADED_RULES, rules_path);
-    # phylax_read_file returns 0 (not an empty Str) when the file is
-    # missing, oversized, or over the per-scan alloc budget.
     var rules_data = phylax_read_file(rules_path);
-    if (rules_data == 0 || str_len(rules_data) == 0) { return 0; }
+    if (rules_data == 0) {
+        # 0 is also what an empty file reads as; that one is readable.
+        if (phylax_file_kind(rules_path) != PHYLAX_KIND_FILE) { return 0 - 1; }
+        if (phylax_file_is_empty(rules_path) == 0) { return 0 - 1; }
+        rules_data = str_from("");
+    }
     var custom_rules = yara_parse_rules(rules_data);
     var ncr = vec_len(custom_rules);
     for (var j = 0; j < ncr; j = j + 1) {
         yara_engine_add_rule(engine, vec_get(custom_rules, j));
     }
+    vec_push(G_LOADED_RULES, rules_path);
+    if (ncr == 0) {
+        var msg = str_cat(str_from("rules: no rules found in "), str_from(rules_path));
+        sakshi_warn(str_data(msg), str_len(msg));
+    }
     return ncr;
+}
+
+# Build the rule engine and load `rules_path` (a cstr, or 0) into it before any
+# scanning starts. Returns 1, or 0 after saying that the file cannot be read.
+#
+# ⚠ Every command that scans calls this first. Until 1.3.5 the first scan to need
+# the engine built it, so in a scan of four or more files the worker threads raced:
+# one marked the rules file as loaded and the others scanned without its rules.
+# Files a --rules rule matches were reported `[ok]` in 297 of 300 runs. An
+# unreadable rules file was ignored without a word.
+fn rules_ready(rules_path) {
+    if (load_custom_rules_once(get_yara_engine(), rules_path) < 0) {
+        str_println(str_cat(str_from("Error: cannot read rules file: "), str_from(rules_path)));
+        return 0;
+    }
+    return 1;
 }
 
 # Read the file `cpath` names for `result`'s scan. Returns its contents as a Str,
@@ -151,6 +176,14 @@ fn run_scan(path, rules_path) {
     var result = scan_result_new(target);
     var start_time = clock_epoch_secs();
 
+    # The commands have loaded the rules already (rules_ready); this is for a direct
+    # caller. Without the rules it was asked to apply, a scan cannot say "clean".
+    var engine = get_yara_engine();
+    if (load_custom_rules_once(engine, rules_path) < 0) {
+        scan_result_not_scanned(result, SCAN_STATUS_UNREADABLE, "rules file cannot be read");
+        return result;
+    }
+
     var data = scan_read_target(result, cpath);
     if (data == 0) {
         if (load64(result + 32) != SCAN_STATUS_SCANNED) {
@@ -171,11 +204,6 @@ fn run_scan(path, rules_path) {
     }
 
     # Step 2: YARA engine scan (reuse global engine)
-    var engine = get_yara_engine();
-
-    # Load custom rules file if specified (once per process — see below)
-    load_custom_rules_once(engine, rules_path);
-
     var yara_findings = yara_engine_scan(engine, data_ptr, data_len);
     var nyf = vec_len(yara_findings);
     for (var i = 0; i < nyf; i = i + 1) {
@@ -328,6 +356,8 @@ fn cmd_scan(paths, rules_path, block_size, do_triage, hoosh_url) {
     var msg = str_from("phylax: starting scan");
     sakshi_info(str_data(msg), str_len(msg));
 
+    if (rules_ready(rules_path) == 0) { return SCAN_EXIT_INCOMPLETE; }
+
     # Collect all target files
     var files = collect_files(paths, config_scan_limit());
     var nfiles = vec_len(files);
@@ -437,6 +467,8 @@ fn cmd_scan(paths, rules_path, block_size, do_triage, hoosh_url) {
 # ================================================================
 
 fn cmd_report(path, format, rules_path) {
+    if (rules_ready(rules_path) == 0) { return SCAN_EXIT_INCOMPLETE; }
+
     # Scan the target and generate a report
     var paths = vec_new();
     vec_push(paths, path);
@@ -504,6 +536,8 @@ fn cmd_watch(paths, recursive, extensions, rules_path) {
     #ifndef CYRIUS_TARGET_AGNOS
     var msg = str_from("phylax: starting file watcher");
     sakshi_info(str_data(msg), str_len(msg));
+
+    if (rules_ready(rules_path) == 0) { return 1; }
 
     # Initialize inotify — sys_inotify_init wrapper from the stdlib
     # composes through SYS_INOTIFY_INIT1 on aarch64 (bare INIT was
@@ -655,21 +689,8 @@ fn cmd_watch(paths, recursive, extensions, rules_path) {
 
 # `file` is a raw argv cstr (or 0 when no file was given).
 fn cmd_rules_list(file) {
+    if (rules_ready(file) == 0) { return 1; }
     var engine = get_yara_engine();
-
-    # Load from file if specified
-    if (file != 0) {
-        if (strlen(file) > 0) {
-            var data = phylax_read_file(file);
-            if (data != 0 && str_len(data) > 0) {
-                var rules = yara_parse_rules(data);
-                var nr = vec_len(rules);
-                for (var i = 0; i < nr; i = i + 1) {
-                    yara_engine_add_rule(engine, vec_get(rules, i));
-                }
-            }
-        }
-    }
 
     var nrules = vec_len(load64(engine));
     str_println(str_cat(str_from("Loaded "), str_cat(str_from_int(nrules), str_from(" rule(s)"))));
@@ -1094,6 +1115,7 @@ fn daemon_response(result) {
 
 fn cmd_daemon(socket_path, rules_path) {
     str_println(str_cat(str_from("Phylax daemon v"), VERSION));
+    if (rules_ready(rules_path) == 0) { return 1; }
     str_println(str_cat(str_from("Listening on: "), str_from(socket_path)));
 
     var fd = daemon_listen(socket_path);

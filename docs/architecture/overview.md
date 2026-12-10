@@ -173,7 +173,7 @@ from the stdlib only — phylax defines none (CHANGELOG 1.3.0).
 | Size limits | 100MB per file; 200MB total for phylax's own files |
 | Archive bombs | Depth 3, 1024 entries, 100MB expand |
 | Path traversal | Quarantine ID validation, agent ID validation |
-| Quarantine | Regular files only; names claimed with an exclusive create |
+| Quarantine | Regular files only; names claimed with an exclusive create; index changed under a lock and replaced atomically |
 | Pattern DoS | 4096 max match offsets |
 | PE/ELF caps | 96 sections (PE), 1024 sections (ELF), 4096 symbols |
 | Daemon | Single-threaded, per-connection isolation |

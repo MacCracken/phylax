@@ -130,9 +130,11 @@ fn test_run_scan_rules_path() {
     var result = run_scan(str_from(TMP_PLAIN), TMP_RULE);
     assert(result != 0, "run_scan with --rules returned a result");
 
-    # A rules path that does not exist must be skipped, not dereferenced.
+    # A rules path that does not exist must not be dereferenced, and the scan must
+    # not pass for a clean one. Until 1.3.5 the file was ignored without a word.
     var missing = run_scan(str_from(TMP_PLAIN), "/tmp/phylax-test-cli/nope.yar");
     assert(missing != 0, "run_scan with a missing --rules file returned a result");
+    assert_eq(load64(missing + 32), SCAN_STATUS_UNREADABLE, "and it is not a clean one");
 
     # An empty rules path is the "flag present but blank" case.
     var blank = run_scan(str_from(TMP_PLAIN), "");
@@ -434,6 +436,62 @@ fn test_collect_empty_directory() {
     return 0;
 }
 
+# ----------------------------------------------------------------
+# The rules a command was asked to use are loaded before it scans, or it refuses.
+# ----------------------------------------------------------------
+
+fn one_path(path) {
+    var v = vec_new();
+    vec_push(v, path);
+    return v;
+}
+
+fn test_rules_must_load() {
+    test_group("rules_must_load");
+    var late = "/tmp/phylax-test-cli/late.yar";
+    xunlink(late);
+    assert_eq(rules_ready(0), 1, "no rules file asked for: ready");
+    assert_eq(rules_ready(late), 0, "a missing rules file is refused");
+    assert_eq(rules_ready(TMP_DIR), 0, "so is a directory");
+    assert_eq(cmd_scan(one_path(TMP_PLAIN), late, 0, 0, 0), 2, "scan exits 2 without its rules");
+    assert_eq(cmd_report(TMP_PLAIN, "json", late), 2, "so does report");
+    assert_eq(cmd_rules_list(late), 1, "rules list exits 1");
+
+    # A failed load is not remembered as done.
+    write_fixture(late, str_from("rule LateMarker { strings: $m = \"late_marker\" condition: $m }\n"));
+    assert_eq(load_custom_rules_once(get_yara_engine(), late), 1, "the file loads once it exists");
+    assert_eq(load_custom_rules_once(get_yara_engine(), late), 0, "and only once");
+
+    var none = "/tmp/phylax-test-cli/none.yar";
+    file_close(file_open(none, O_WRONLY | O_CREAT | O_TRUNC, 0o600));
+    assert_eq(rules_ready(none), 1, "an empty rules file is readable, and has no rules");
+    return 0;
+}
+
+# A scan of PARALLEL_THRESHOLD files or more runs on worker threads. Until 1.3.5 the
+# first worker loaded the rules while the others scanned without them, so files a
+# --rules rule matches came back `[ok]` in 297 of 300 runs.
+fn test_rules_before_threads() {
+    test_group("rules_before_threads");
+    var dir = "/tmp/phylax-test-cli/par";
+    xmkdir(dir, 448);
+    for (var i = 0; i < 16; i = i + 1) {
+        var name = str_cat(str_from("/tmp/phylax-test-cli/par/f"), str_from_int(i));
+        write_fixture(str_to_cstr(name), str_from("xx par_marker_5 yy\n"));
+    }
+    var rules = "/tmp/phylax-test-cli/par.yar";
+    write_fixture(rules, str_from("rule ParMarker { strings: $m = \"par_marker_5\" condition: $m }\n"));
+
+    # A new process: no engine yet, and nothing loaded.
+    for (var round = 0; round < 5; round = round + 1) {
+        G_YARA_ENGINE = 0;
+        G_LOADED_RULES = 0;
+        cmd_scan(one_path(dir), rules, 0, 0, 0);
+        assert_eq(G_TOTAL_FINDINGS, 16, "every file matches the custom rule, once");
+    }
+    return 0;
+}
+
 fn main() {
     phylax_init();
     setup_fixtures();
@@ -453,6 +511,8 @@ fn main() {
     test_scan_exit_code();
     test_daemon_response();
     test_collect_empty_directory();
+    test_rules_must_load();
+    test_rules_before_threads();
 
     return assert_summary();
 }
