@@ -143,6 +143,170 @@ fn test_tar_detection() {
     assert_eq(detect_tar(nottar, 512), 0, "random data not TAR");
 }
 
+# ----------------------------------------------------------------
+# Polyglots and embedded programs. Until 1.4.0 "polyglot" meant that the
+# bytes of a magic number occur anywhere, so any file with `MZ` in it was one.
+# ----------------------------------------------------------------
+
+fn blank(n) {
+    var d = alloc(n);
+    memset(d, 65, n);
+    return d;
+}
+
+fn put(d, at, text) {
+    memcpy(d + at, text, strlen(text));
+    return 0;
+}
+
+# A PE image at `at`, whose own header starts 64 bytes on.
+fn put_pe(d, at) {
+    put(d, at, "MZ");
+    store32(d + at + 0x3C, 64);
+    store32(d + at + 64, 0x4550);
+    store16(d + at + 88, 0x20B);
+    return 0;
+}
+
+fn put_elf(d, at) {
+    store32(d + at, 0x464C457F);
+    store8(d + at + 4, 2);
+    store8(d + at + 5, 1);
+    store8(d + at + 6, 1);
+    store16(d + at + 52, 64);
+    return 0;
+}
+
+# The end of a ZIP with one entry, so that the file of `n` bytes ends with it.
+fn put_zip_end(d, n) {
+    store32(d + n - 22 - 46, 0x02014B50);
+    memset(d + n - 22, 0, 22);
+    store32(d + n - 22, 0x06054B50);
+    store8(d + n - 12, 1);
+    store8(d + n - 10, 46);
+    return 0;
+}
+
+# The names of the findings for `d`, joined with spaces.
+fn finding_names(d, n) {
+    var found = analyze_findings(d, n, scan_target_memory());
+    var names = str_from("");
+    for (var i = 0; i < vec_len(found); i = i + 1) {
+        if (i > 0) { names = str_cat(names, str_from(" ")); }
+        names = str_cat(names, load64(vec_get(found, i) + 24));
+    }
+    return names;
+}
+
+fn says(d, n, expected, msg) {
+    var got = finding_names(d, n);
+    if (str_eq(got, str_from(expected)) == 0) { str_println(str_cat(str_from("    got: "), got)); }
+    assert(str_eq(got, str_from(expected)), msg);
+    return 0;
+}
+
+fn test_polyglot() {
+    test_group("polyglot");
+    var n = 4096;
+
+    # What was reported as HIGH on 209 of the 2,301 files in one /usr/bin.
+    var prog = blank(n);
+    put_elf(prog, 0);
+    put(prog, 900, "MZ and %PDF and PK\x03\x04");
+    says(prog, n, "", "a program that contains the magic numbers is a program");
+
+    var png = blank(n);
+    put(png, 0, "\x89PNG");
+    says(png, n, "", "a picture is a picture");
+    put_zip_end(png, n);
+    says(png, n, "polyglot_file", "one that unzips is also an archive");
+    store8(png + n - 10, 45);
+    says(png, n, "", "an end record that leads to no directory is not an archive");
+    store8(png + n - 10, 46);
+    says(png, n - 1, "", "nor one that is cut short");
+    var middle = blank(n);
+    put(middle, 0, "\x89PNG");
+    put_zip_end(middle, n - 100);
+    says(middle, n, "", "nor one with more of the file after it");
+
+    var pdf = blank(n);
+    put(pdf, 0, "\xFF\xD8\xFF");
+    put(pdf, 1000, "%PDF-1.7");
+    says(pdf, n, "polyglot_file", "a picture that also opens as a PDF");
+    put(pdf, 1000, "AAAAAAAA");
+    put(pdf, 1030, "%PDF-1.7");
+    says(pdf, n, "", "a PDF header past the first 1024 bytes does not open");
+
+    var zip = blank(n);
+    store32(zip, 0x04034B50);
+    put(zip, 40, "%PDF-1.7");
+    put_zip_end(zip, n);
+    says(zip, n, "", "an archive that holds a PDF is an archive");
+    assert_eq(vec_len(detect_polyglot(zip, n)), 1, "with one format");
+    return 0;
+}
+
+fn test_embedded_program() {
+    test_group("embedded_program");
+    var n = 4096;
+
+    var doc = blank(n);
+    put(doc, 0, "\xFF\xD8\xFF");
+    put_pe(doc, 1000);
+    says(doc, n, "EmbeddedPE", "a Windows program inside a picture");
+    store8(doc + 1064, 81);
+    says(doc, n, "", "MZ that leads to no PE header is two letters");
+    put_elf(doc, 2000);
+    says(doc, n, "EmbeddedELF", "a Linux program inside a picture");
+    store8(doc + 2052, 65);
+    says(doc, n, "", "an ELF magic with the wrong header size is four bytes");
+
+    var data = blank(n);
+    put_pe(data, 1000);
+    says(data, n, "EmbeddedPE", "a Windows program inside unknown data");
+    var objects = blank(n);
+    put(objects, 0, "!<arch>\n");
+    put_elf(objects, 1000);
+    says(objects, n, "", "a static library is made of ELF files");
+
+    var own = blank(n);
+    put_pe(own, 0);
+    says(own, n, "", "a Windows program does not contain itself");
+    put_elf(own, 2000);
+    says(own, n, "EmbeddedELF", "one that carries a Linux program does");
+    var linux = blank(n);
+    put_elf(linux, 0);
+    put_elf(linux, 2000);
+    says(linux, n, "", "a Linux program may carry another (its vDSO)");
+    put_pe(linux, 1000);
+    says(linux, n, "EmbeddedPE", "but not a Windows one");
+    var tar = blank(n);
+    put(tar, 257, "ustar");
+    put_pe(tar, 1000);
+    says(tar, n, "", "an archive's entries are scanned on their own");
+    return 0;
+}
+
+# High entropy says a file is compressed or encrypted; these are, by their type.
+fn test_entropy_by_type() {
+    test_group("entropy_by_type");
+    var n = 65536;
+    var d = alloc(n);
+    for (var i = 0; i < n; i = i + 1) { store8(d + i, i & 0xFF); }
+    says(d, n, "high_entropy", "random-looking data of no known type");
+    store32(d, 0x464C457F);
+    says(d, n, "high_entropy", "and a program of it");
+    store32(d, 0x474E5089);
+    says(d, n, "", "a PNG looks like that");
+    store32(d, 0x00088B1F);
+    says(d, n, "", "and a GZIP");
+    store32(d, 0xE0FFD8FF);
+    says(d, n, "", "and a JPEG");
+    store32(d, 0x04034B50);
+    says(d, n, "", "and a ZIP");
+    return 0;
+}
+
 fn main() {
     phylax_init();
 
@@ -150,6 +314,9 @@ fn main() {
     test_chi_squared();
     test_file_detection();
     test_tar_detection();
+    test_polyglot();
+    test_embedded_program();
+    test_entropy_by_type();
 
     return assert_summary();
 }

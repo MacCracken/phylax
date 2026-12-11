@@ -125,7 +125,34 @@
 - **An archive not scanned in full says so**; compressed and encrypted ZIP entries were `[ok]`
 - Suite 575 → **786**, on x86_64 and aarch64
 
+### v1.4.0 — EICAR, a starter rule set, quiet on ordinary programs (2026-12-10)
+- **`EicarTestFile`** and 13 new rules (18 in all), each with a source, a true positive, near
+  misses and a measured false-positive count: `docs/guides/built-in-rules.md`
+- **What a file is, is not a finding** (ADR 0003): `IsPE` / `IsELF` removed, type in the JSON
+  report; `scan` exits 0 on ordinary programs. Partly scanned archives still exit 1
+- **Polyglot and embedded-program checks read headers** instead of looking for magic numbers;
+  209 of 2,301 files in one `/usr/bin` had been HIGH or CRITICAL
+- **One search pass for all patterns**: 3.35 ms → 0.15 ms per 64 KiB, with more rules
+- Suite 786 → **976**, on x86_64 and aarch64; 780 of them on agnos in QEMU
+
 ## Backlog
+
+### What phylax still does not detect
+The starter set is small on purpose. In the order that would help most:
+- **Contents of compressed files.** Nothing inside a deflated ZIP, a GZIP, zstd, xz or 7z is
+  seen (see v0.9.3 below). Most malware arrives compressed.
+- **Variants.** Rules are exact text. Regular expressions and hex wildcards in `.yar` files
+  would allow rules that survive a changed variable or address (see "CLI rules files").
+- **Most known malware.** No signature set and no feed. A source with a license that allows
+  redistribution has to be chosen first; `phylax intel import` already takes hash lists.
+- **Whole classes without a rule:** Office macros, PDF scripts, macOS programs, Java and
+  Android packages, Linux kernel rootkits, altered configuration.
+- **Detection rate is unknown.** No rule has been run against real samples. That needs an
+  isolated machine and a sample source, and is the first thing to do before adding more rules.
+
+### Compressed formats phylax does not recognize
+- zstd, xz, bzip2 and 7z are reported as `high_entropy` (MEDIUM): 12,509 of the 12,970 such
+  findings on clean files. They should be known types with the INFO note that GZIP has.
 
 ### v0.9.1 — TAR Support
 - TAR header parsing (512-byte blocks)

@@ -17,6 +17,13 @@ fn fuzz_main(data, len) {
     # Fuzz ELF parser
     parse_elf(data, len);
 
+    # Fuzz the checks for a second format and an embedded program
+    detect_polyglot(data, len);
+    embedded_program(data, len);
+
+    # Fuzz the built-in rules
+    yara_engine_scan(get_yara_engine(), data, len);
+
     # Fuzz string extraction
     extract_ascii(data, len, 4);
 

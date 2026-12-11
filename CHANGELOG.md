@@ -2,6 +2,95 @@
 
 All notable changes to Phylax will be documented in this file.
 
+## [1.4.0] - 2026-12-10
+
+**phylax detects the EICAR test file, has a starter rule set, and no longer reports every
+program.** 1.3.5 had seven built-in rules and called the standard antivirus test file clean.
+It also exited 1 on every ordinary program: of the 2,301 files in one `/usr/bin`, 1,969
+had a finding and 209 were rated HIGH or CRITICAL for containing the two bytes `MZ`. The same
+scan now has 1 finding, with 18 rules, in 4.1 s instead of 26.8 s. No dependency or toolchain
+changes.
+
+### Breaking
+
+- **An ordinary ELF or PE file has no finding, so `scan` exits 0 for it** (1 before). The
+  rules `IsPE` and `IsELF` are gone; `watch` raises no alert, the daemon answers
+  `"findings":0`, and reports count the file as clean. The type is `file_type` in the JSON
+  report. Why, and why not a higher threshold: ADR 0003. *Migration:* if you used the finding
+  to find programs, put this in a `--rules` file:
+  `rule Program { meta: severity = "info" condition: elf.type >= 0 or pe.machine >= 0 }`.
+- **The default threshold is still INFO.** An archive that was not scanned in full still has
+  a finding and still exits 1.
+- **`polyglot_file` means the file opens as two formats:** a PDF header in the first 1024
+  bytes, or a ZIP end record at the end. It meant that another format's magic number occurs
+  anywhere. A whole program inside another kind of file is now `EmbeddedPE` or `EmbeddedELF`.
+- **`EmbeddedPE` is a structural check, not a rule.** It matched every PE file, and compilers
+  and debuggers that contain the DOS message. Its category is Embedded Payload.
+- **`high_entropy` is not reported for ZIP, GZIP, PNG and JPEG files,** which are compressed
+  by design. `.png` and `.jpg` files exit 0. One that has another finding is no longer raised
+  to CRITICAL for its compression.
+- **Narrowed:** `RansomwareIndicators` needs the words of a ransom note, not two of `bitcoin`,
+  `decrypt` and `ransom`. `SuspiciousAPIs` needs a Windows program or a .NET import.
+  `NopSled` leaves out programs and static libraries. `UPXPacked` needs a program.
+- **Library:** `detect_polyglot` returns the formats the data opens as. `ScanResult` has a
+  new last field, `file_type`; build it with `scan_result_new`. `YaraEngine` and
+  `YaraConstraints` have new fields; use `yara_engine_new`, `yara_engine_add_rule` and
+  `yara_constraints_new`.
+
+### Added
+
+- **`EicarTestFile` (CRITICAL)**, as EICAR defines the file: the 68 bytes first, then only
+  spaces, tabs, LF, CR or Ctrl-Z, 128 bytes at most. Also found in a ZIP or TAR that stores
+  it uncompressed.
+- **13 rules**, each written from a public description that the guide links: `MiraiBot`,
+  `XzBackdoor`, `PreloadRootkit`, `CoinMiner`, `ReverseShell`, `IoTDropperScript`,
+  `CryptojackingScript`, `WebShell`, `EncodedScriptPayload`, `PowerShellDownload`,
+  `ReflectiveLoader`, `Mimikatz`, `RecoveryDeletion`.
+- **`docs/guides/built-in-rules.md`**: every rule with its severity, reason, source and
+  measured false positives, and what phylax does not detect.
+
+### Fixed
+
+- **`UPXPacked` finds packed Linux programs.** It looked for Windows section names, which
+  they do not have. Checked against UPX's own packed release.
+- **phylax does not detect itself.** 1.3.5 found five threats in its own program.
+
+### Performance
+
+- **All patterns are searched for in one pass over the file.** Each pattern used to read the
+  whole file, about 3.6 ns a byte, so rules of any number made scans slower in proportion.
+
+  | | 1.3.5 | 1.4.0 |
+  |---|---:|---:|
+  | Built-in rules, 64 KiB (7 rules, then 18) | 3.35 ms | 0.15 ms |
+  | `scan /usr/bin`, 1.5 GB, 4 threads | 26.8 s | 4.1 s |
+  | One 29 MB file with 40 more rules | 6.1 s | 0.8 s |
+
+- A scan hashes the file and measures its entropy once; it did both twice.
+
+### Verified
+
+- Suite 786 → **976 assertions** across 20 files, on x86_64 and aarch64. Of 43 deliberate
+  faults in the new code the tests catch 42; the other does not change what the rule matches.
+- False positives: 240,250 files assumed clean (`/usr/bin`, `/usr/lib`, `/usr/share`,
+  WordPress, the 16 tools of the first agnos image). 15 of the 18 rules have none. The others
+  have 7 in all, listed in the guide.
+- 400,000 generated files, each ending at an unreadable page: no over-read in the new checks
+  or the search.
+- agnos 1.57.19 in QEMU (OVMF): the EICAR file and a ZIP holding it are found and exit 1,
+  ordinary tools are `[ok]`, and the notes for partly scanned archives still exit 1. 1.3.5,
+  run beside it, calls the EICAR file clean. 17 of the 20 test files build for agnos and pass
+  there (780 assertions). Not run on hardware.
+
+### Known / not fixed
+
+- **No rule has been run against a collection of real malware.** The tests use text built from
+  the published descriptions.
+- Rules are exact text, so a changed variant gets past them, and nothing inside a compressed
+  file is seen. The full list is in the guide.
+- A file compressed with zstd, xz or 7z is reported as `high_entropy`, not as an archive that
+  was not scanned.
+
 ## [1.3.5] - 2026-12-10
 
 **Rules you ask for are always applied, and quarantine never loses a record.** A scan

@@ -27,13 +27,11 @@ fn setup_fixtures() {
     write_fixture(TMP_RULE, str_from("rule t { strings: $a = \"MZ\" condition: $a }\n"));
     write_fixture(TMP_PLAIN, str_from("hello\n"));
 
-    # An MZ header followed by a NOP run — trips the built-in IsPE and
-    # NopSled rules, so the scan actually produces findings to render.
+    # A NOP run in a file that is not a program — trips the built-in NopSled rule, so
+    # the scan actually produces findings to render.
     var n = 256;
     var buf = alloc(n);
-    store8(buf, 0x4D);      # 'M'
-    store8(buf + 1, 0x5A);  # 'Z'
-    for (var i = 2; i < n; i = i + 1) { store8(buf + i, 0x90); }
+    for (var i = 0; i < n; i = i + 1) { store8(buf + i, 0x90); }
     file_write_all(TMP_EXE, buf, n);
     return 0;
 }
@@ -115,7 +113,7 @@ fn test_run_scan_target_is_str() {
     # with a target that actually produces findings, which is the case that
     # crashed every renderer through 1.2.5.
     var hit = run_scan(str_from(TMP_EXE), 0);
-    assert(vec_len(load64(hit + 8)) > 0, "the MZ/NOP fixture produced findings");
+    assert(vec_len(load64(hit + 8)) > 0, "the NOP fixture produced findings");
 
     var results = vec_new();
     vec_push(results, result);
@@ -424,6 +422,53 @@ fn test_scan_exit_code() {
     return 0;
 }
 
+# What a program is, is not a finding (ADR 0003), and an archive that was only partly
+# scanned is one. Until 1.4.0 every ELF and PE file exited 1.
+fn scan_exit(path, threshold) {
+    var paths = vec_new();
+    vec_push(paths, path);
+    G_SEVERITY_THRESHOLD = threshold;
+    G_EXIT_CODE = 1;
+    var code = cmd_scan(paths, 0, 0, 0, 0);
+    G_SEVERITY_THRESHOLD = SEVERITY_INFO;
+    return code;
+}
+
+fn test_scan_exit_by_content() {
+    test_group("scan_exit_by_content");
+    var n = 4096;
+    var elf = alloc(n);
+    memset(elf, 0, n);
+    store32(elf, 0x464C457F);
+    store8(elf + 4, 2);
+    store8(elf + 5, 1);
+    store8(elf + 6, 1);
+    store8(elf + 16, 2);
+    store8(elf + 52, 64);
+    memcpy(elf + 900, "%PDF", 4);
+    file_write_all("/tmp/phylax-test-cli/prog", elf, n);
+    assert_eq(scan_exit("/tmp/phylax-test-cli/prog", SEVERITY_INFO), 0, "an ordinary program exits 0");
+    var r = run_scan(str_from("/tmp/phylax-test-cli/prog"), 0);
+    assert_eq(vec_len(load64(r + 8)), 0, "with no findings");
+    assert_eq(load64(r + 48), FILETYPE_ELF, "its type is on the result");
+    var one = vec_new();
+    vec_push(one, r);
+    var js = report_render_json(report_from_results(str_from("s"), one));
+    assert(phylax_str_contains(js, str_from("\"file_type\":\"ELF\"")), "and in the JSON report");
+
+    var gz = "\x1F\x8B\x08\x00\x00\x00\x00\x00\x00\x03\x4B\x04\x00";
+    file_write_all("/tmp/phylax-test-cli/a.gz", gz, 13);
+    assert_eq(scan_exit("/tmp/phylax-test-cli/a.gz", SEVERITY_INFO), 1, "an archive that was not scanned in full exits 1");
+    assert_eq(scan_exit("/tmp/phylax-test-cli/a.gz", SEVERITY_LOW), 0, "unless the caller asks for more than a note");
+
+    var e = str_cat(str_from("X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR"), str_from("-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"));
+    write_fixture("/tmp/phylax-test-cli/eicar.com", e);
+    assert_eq(scan_exit("/tmp/phylax-test-cli/eicar.com", SEVERITY_INFO), 1, "the EICAR file exits 1");
+    assert_eq(scan_exit("/tmp/phylax-test-cli/eicar.com", SEVERITY_CRITICAL), 1, "at every threshold");
+    xunlink("/tmp/phylax-test-cli/eicar.com");
+    return 0;
+}
+
 fn test_daemon_response() {
     test_group("daemon_response");
     var ok = daemon_response(run_scan(str_from(TMP_PLAIN), 0));
@@ -567,6 +612,7 @@ fn main() {
     test_not_scanned_status();
     test_scan_outlives_read_budget();
     test_scan_exit_code();
+    test_scan_exit_by_content();
     test_daemon_response();
     test_collect_empty_directory();
     test_rules_must_load();

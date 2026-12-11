@@ -63,6 +63,12 @@ fn test_null_inputs_analyze() {
     # and produce the same value as the documented empty case.
     assert_eq(shannon_entropy(0, 256), shannon_entropy(0, 0), "shannon_entropy(null) = empty result");
     assert_eq(chi_squared(0, 256), chi_squared(0, 0), "chi_squared(null) = empty result");
+
+    assert_eq(find_pe_image(0, 256, 0), 0 - 1, "find_pe_image(null) = -1");
+    assert_eq(find_elf_image(0, 256, 0), 0 - 1, "find_elf_image(null) = -1");
+    assert_eq(opens_as_pdf(0, 256), 0, "opens_as_pdf(null) = 0");
+    assert_eq(opens_as_zip(0, 256), 0, "opens_as_zip(null) = 0");
+    assert_eq(vec_len(yara_engine_scan(get_yara_engine(), 0, 256)), 0, "yara_engine_scan(null) = empty");
 }
 
 fn test_null_inputs_strings_utils() {
@@ -137,6 +143,12 @@ fn test_negative_lengths() {
     assert_eq(parse_pe(d, 0 - 1), 0, "parse_pe(negative len) = 0");
     assert_eq(parse_elf(d, 0 - 1), 0, "parse_elf(negative len) = 0");
     assert_eq(memmem(d, 0 - 1, d, 4), 0 - 1, "memmem(negative hlen) = -1");
+    assert_eq(find_pe_image(d, 0 - 1, 0), 0 - 1, "find_pe_image(negative len) = -1");
+    assert_eq(find_pe_image(d, 256, 0 - 5), 0 - 1, "find_pe_image(negative start) = -1");
+    assert_eq(find_elf_image(d, 0 - 1, 0), 0 - 1, "find_elf_image(negative len) = -1");
+    assert_eq(opens_as_pdf(d, 0 - 1), 0, "opens_as_pdf(negative len) = 0");
+    assert_eq(opens_as_zip(d, 0 - 1), 0, "opens_as_zip(negative len) = 0");
+    assert_eq(vec_len(yara_engine_scan(get_yara_engine(), d, 0 - 1)), 0, "yara_engine_scan(negative len) = empty");
 }
 
 # ================================================================

@@ -1,0 +1,401 @@
+# ================================================================
+# Built-in detection rules
+# ================================================================
+
+# A small starter set. docs/guides/built-in-rules.md has the source each rule was
+# written from, the reason for its severity and how often it fires on clean files; a
+# change here needs a change there. Every rule has a test in tests/test_rules.tcyr.
+#
+# ⚠ Texts are given in two halves, so phylax's own program does not contain them. Until
+# 1.4.0 it did, and `phylax scan /bin/phylax` found five threats in itself.
+
+# A rule with no patterns yet. `tags` is a cstr, separated by commas.
+fn builtin_rule(name, severity, tags, description) {
+    var rule = yara_rule_new(str_from(name));
+    store64(rule + 8, str_from(description));
+    store64(rule + 16, severity);
+    store64(rule + 24, str_split(str_from(tags), str_from(",")));
+    return rule;
+}
+
+fn builtin_add(rule, pat) {
+    vec_push(load64(rule + 32), pat);
+    return pat;
+}
+
+# The text `a` followed by `b`.
+fn builtin_text(rule, a, b) {
+    return builtin_add(rule, yara_pattern_from_string(str_from("$"), str_cat(str_from(a), str_from(b))));
+}
+
+# The same in any mix of upper and lower case.
+fn builtin_nocase(rule, a, b) {
+    var pat = builtin_text(rule, a, b);
+    store64(pat + 40, 1);
+    return pat;
+}
+
+# The same in any case, as Windows programs store text: two bytes a character (UTF-16).
+fn builtin_wide(rule, a, b) {
+    var text = str_cat(str_from(a), str_from(b));
+    var n = str_len(text);
+    var bytes = alloc(n * 2);
+    for (var i = 0; i < n; i = i + 1) {
+        store8(bytes + i * 2, load8(str_data(text) + i));
+        store8(bytes + i * 2 + 1, 0);
+    }
+    var pat = builtin_add(rule, yara_pattern_from_bytes(str_from("$"), bytes, n * 2));
+    store64(pat + 40, 1);
+    return pat;
+}
+
+# `text` with every byte XORed with `key`.
+fn builtin_xor(rule, text, key) {
+    var n = strlen(text);
+    var bytes = alloc(n);
+    for (var i = 0; i < n; i = i + 1) { store8(bytes + i, load8(text + i) ^ key); }
+    return builtin_add(rule, yara_pattern_from_bytes(str_from("$"), bytes, n));
+}
+
+# How the patterns decide: `n` of them, or a condition.
+fn builtin_at_least(rule, n) {
+    store64(rule + 40, YARA_COND_AT_LEAST);
+    store64(rule + 56, n);
+    return rule;
+}
+
+fn builtin_when(rule, cond) {
+    store64(rule + 40, YARA_COND_EXPRESSION);
+    store64(rule + 48, cond);
+    return rule;
+}
+
+# Conditions: any of patterns `first` to `last`; the file is an ELF / a PE program.
+fn builtin_any(first, last) {
+    var cond = cond_expr_pat(first);
+    for (var i = first + 1; i <= last; i = i + 1) { cond = cond_expr_or(cond, cond_expr_pat(i)); }
+    return cond;
+}
+
+fn builtin_is_elf() { return cond_expr_elf_type(YARA_CMP_GE, 0); }
+fn builtin_is_pe()  { return cond_expr_pe_machine(YARA_CMP_GE, 0); }
+
+# ----------------------------------------------------------------
+# The test file
+# ----------------------------------------------------------------
+
+# The file EICAR defines: exactly these 68 bytes first, then at most 60 more, each a
+# space, a tab, LF, CR or Ctrl-Z. Critical because the file exists to be treated as the
+# worst kind of find, so a pipeline set to stop only on those can be tested with it.
+fn builtin_eicar() {
+    var r = builtin_rule("EicarTestFile", SEVERITY_CRITICAL, "test",
+      "EICAR anti-malware test file (harmless; it shows that detection works)");
+    builtin_text(r, "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR", "-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*");
+    var c = load64(r + 64);
+    store64(c + 8, 128);
+    store64(c + 16, 0);
+    store64(c + 24, 68);
+    return r;
+}
+
+# ----------------------------------------------------------------
+# Linux programs
+# ----------------------------------------------------------------
+
+# Mirai and the bots built from its published source keep their strings XORed with
+# 0x22. Two of them together in one program do not happen by accident.
+fn builtin_mirai() {
+    var r = builtin_rule("MiraiBot", SEVERITY_CRITICAL, "botnet,linux",
+      "Strings encoded the way the Mirai botnet encodes them");
+    builtin_xor(r, "zollard", 0x22);
+    builtin_xor(r, "nameserver", 0x22);
+    builtin_xor(r, "/etc/resolv.conf", 0x22);
+    builtin_xor(r, "/bin/busybox", 0x22);
+    builtin_xor(r, "applet not found", 0x22);
+    builtin_xor(r, "TSource Engine Query", 0x22);
+    builtin_xor(r, "cloudflare-nginx", 0x22);
+    return builtin_when(r, cond_expr_and(builtin_is_elf(), cond_expr_n_of(2)));
+}
+
+# CVE-2024-3094: the first instructions of the code hidden in liblzma 5.6.0 and 5.6.1.
+fn builtin_xz() {
+    var r = builtin_rule("XzBackdoor", SEVERITY_CRITICAL, "backdoor,linux",
+      "Code of the xz / liblzma backdoor (CVE-2024-3094)");
+    builtin_add(r, yara_pattern_from_hex(str_from("$"),
+        str_from("f30f1efa554889f54c89ce5389fb81e7000000804883ec28488954241848894c2410")));
+    return builtin_when(r, cond_expr_and(builtin_is_elf(), cond_expr_pat(0)));
+}
+
+# A library that looks up the next definition of a function (dlsym), names readdir and
+# names the file that loads a library into every program: it hides files, itself first.
+# Small ones only: the Java runtime names all three, and is over 20 MB.
+fn builtin_preload_rootkit() {
+    var r = builtin_rule("PreloadRootkit", SEVERITY_HIGH, "rootkit,linux",
+      "Shared library that can hide files through /etc/ld.so.preload");
+    builtin_text(r, "/etc/ld.so", ".preload");
+    builtin_text(r, "read", "dir");
+    builtin_text(r, "dl", "sym");
+    store64(load64(r + 64) + 8, 2 * 1024 * 1024);
+    return builtin_when(r, cond_expr_and(cond_expr_elf_type(YARA_CMP_EQ, 3), cond_expr_all_of()));
+}
+
+# Medium: a miner may be wanted. What it says is that the file talks to a mining pool.
+fn builtin_miner() {
+    var r = builtin_rule("CoinMiner", SEVERITY_MEDIUM, "miner",
+      "Speaks the Stratum protocol of cryptocurrency mining pools");
+    builtin_text(r, "stratum", "+tcp://");
+    builtin_text(r, "stratum", "+ssl://");
+    builtin_text(r, "mining.", "subscribe");
+    builtin_text(r, "mining.", "authorize");
+    builtin_text(r, "mining.", "submit");
+    return builtin_at_least(r, 2);
+}
+
+# UPX leaves its magic in what it packs. A Windows program has its section names too, a
+# Linux program the line saying what packed it (and never the section names, so the
+# rule before 1.4.0 could not match one).
+fn builtin_upx() {
+    var r = builtin_rule("UPXPacked", SEVERITY_MEDIUM, "packer,upx", "Binary is packed with UPX");
+    builtin_text(r, "UP", "X0");
+    builtin_text(r, "UP", "X1");
+    builtin_text(r, "UP", "X!");
+    builtin_text(r, "packed with the UPX", " executable packer");
+    var windows = cond_expr_and(builtin_is_pe(), cond_expr_n_of(2));
+    var linux = cond_expr_and(builtin_is_elf(), cond_expr_and(cond_expr_pat(2), cond_expr_pat(3)));
+    return builtin_when(r, cond_expr_or(windows, linux));
+}
+
+# ----------------------------------------------------------------
+# Scripts and commands
+# ----------------------------------------------------------------
+
+# The one-liners that give a remote machine a shell here.
+# ⚠ `rsync -e /bin/ssh` contains "nc -e /bin/sh"; the space after "sh" tells them apart.
+fn builtin_reverse_shell() {
+    var r = builtin_rule("ReverseShell", SEVERITY_HIGH, "backdoor,script",
+      "Command that connects a shell to another machine");
+    builtin_text(r, ">& /dev", "/tcp/");
+    builtin_text(r, ">&/dev", "/tcp/");
+    builtin_text(r, "0>", "&1");
+
+    builtin_text(r, "mk", "fifo");
+    builtin_text(r, "/sh -i", " 2>&1");
+    builtin_text(r, "/bash -i", " 2>&1");
+
+    builtin_text(r, "os.du", "p2(");
+    builtin_text(r, ".conn", "ect((");
+    builtin_text(r, ".fileno()", ",0)");
+    builtin_text(r, ".fileno()", ", 0)");
+
+    builtin_text(r, "nc -e /bin", "/bash");
+    builtin_text(r, "nc -e /bin", "/sh ");
+    builtin_text(r, "nc -c /bin", "/bash");
+    builtin_text(r, "nc -c /bin", "/sh ");
+    builtin_text(r, "ncat -e /bin", "/bash");
+    builtin_text(r, "ncat -e /bin", "/sh ");
+    builtin_text(r, "exec(\"/bin", "/sh -i");
+    builtin_text(r, "exec(\"/bin", "/bash -i");
+    builtin_text(r, "sprintf(\"/bin", "/sh -i");
+
+    var cond = builtin_any(10, 18);
+    cond = cond_expr_or(cond, cond_expr_and(builtin_any(0, 1), cond_expr_pat(2)));
+    cond = cond_expr_or(cond, cond_expr_and(cond_expr_pat(3), builtin_any(4, 5)));
+    var python = cond_expr_and(cond_expr_pat(6), cond_expr_and(cond_expr_pat(7), builtin_any(8, 9)));
+    return builtin_when(r, cond_expr_or(cond, python));
+}
+
+# How the installers of Mirai and its relatives look for a directory they can write to.
+fn builtin_iot_dropper() {
+    var r = builtin_rule("IoTDropperScript", SEVERITY_HIGH, "botnet,script",
+      "Installer script of the kind that spreads Mirai-like botnets");
+    builtin_text(r, "cd /tmp ||", " cd /var/run");
+    return builtin_at_least(r, 1);
+}
+
+# A miner's name next to a command that switches off protection or removes a rival.
+fn builtin_cryptojacking() {
+    var r = builtin_rule("CryptojackingScript", SEVERITY_HIGH, "miner,script",
+      "Installs a hidden miner, or removes another one, after weakening the system");
+    builtin_text(r, "kdev", "tmpfsi");
+    builtin_text(r, "kin", "sing");
+    builtin_text(r, "xm", "rig");
+    builtin_text(r, "stratum", "+tcp://");
+    builtin_text(r, "SELINUX=", "disabled");
+    builtin_text(r, "setenforce", " 0");
+    builtin_text(r, "/etc/ld.so", ".preload");
+    builtin_text(r, "pkill", " -f ");
+    builtin_text(r, "crontab", " -");
+    builtin_text(r, "chattr", " -i");
+    return builtin_when(r, cond_expr_and(builtin_any(0, 3), builtin_any(4, 9)));
+}
+
+# Server pages that run whatever the visitor sends.
+fn builtin_web_shell() {
+    var r = builtin_rule("WebShell", SEVERITY_HIGH, "webshell,script",
+      "Server page that runs code or commands taken from the request");
+    builtin_text(r, "eval($_", "POST");
+    builtin_text(r, "eval($_", "GET");
+    builtin_text(r, "eval($_", "REQUEST");
+    builtin_text(r, "assert($_", "POST");
+    builtin_text(r, "assert($_", "GET");
+    builtin_text(r, "assert($_", "REQUEST");
+    builtin_text(r, "system($_", "POST");
+    builtin_text(r, "system($_", "GET");
+    builtin_text(r, "system($_", "REQUEST");
+    builtin_text(r, "exec($_", "POST");
+    builtin_text(r, "exec($_", "GET");
+    builtin_text(r, "exec($_", "REQUEST");
+    builtin_text(r, "passthru($_", "POST");
+    builtin_text(r, "passthru($_", "GET");
+    builtin_text(r, "passthru($_", "REQUEST");
+    builtin_text(r, "eval(base64", "_decode(");
+    builtin_text(r, "eval(gz", "inflate(");
+    builtin_text(r, "eval(Request", ".Item[");
+    return builtin_at_least(r, 1);
+}
+
+# Medium: some honest installers and packers do this too.
+# ⚠ `base64 -d | sha256sum` contains "base64 -d | sh"; the newline tells them apart.
+fn builtin_encoded_script() {
+    var r = builtin_rule("EncodedScriptPayload", SEVERITY_MEDIUM, "obfuscation,script",
+      "Script that decodes hidden code and runs it");
+    builtin_text(r, "exec(base64", ".b64decode(");
+    builtin_text(r, "exec(", "b64decode(");
+    builtin_text(r, "__import__('base64')", ".b64decode(");
+    builtin_text(r, "__import__(\"base64\")", ".b64decode(");
+    builtin_text(r, "exec(zlib", ".decompress(");
+    builtin_text(r, "exec(marshal", ".loads(");
+    builtin_text(r, "eval(", "atob(");
+    builtin_text(r, "eval(Buffer", ".from(");
+    builtin_text(r, "base64 -d |", " bash");
+    builtin_text(r, "base64 -d|", "bash");
+    builtin_text(r, "base64 -d |", " sh\n");
+    builtin_text(r, "base64 -d|", "sh\n");
+    builtin_text(r, "base64 --decode |", " bash");
+    builtin_text(r, "base64 --decode|", "bash");
+    builtin_text(r, "base64 --decode |", " sh\n");
+    builtin_text(r, "base64 --decode|", "sh\n");
+    return builtin_at_least(r, 1);
+}
+
+# Medium: the documented way to install Chocolatey is exactly this.
+fn builtin_powershell() {
+    var r = builtin_rule("PowerShellDownload", SEVERITY_MEDIUM, "downloader,script,windows",
+      "PowerShell command that downloads code and runs it");
+    builtin_nocase(r, "Net.Web", "Client");
+    builtin_nocase(r, "Download", "String(");
+    builtin_nocase(r, "Invoke-", "Expression");
+    builtin_nocase(r, "ie", "x ");
+    builtin_nocase(r, "ie", "x(");
+    return builtin_when(r, cond_expr_and(cond_expr_and(cond_expr_pat(0), cond_expr_pat(1)), builtin_any(2, 4)));
+}
+
+# ----------------------------------------------------------------
+# Windows programs and ransomware
+# ----------------------------------------------------------------
+
+# Two of the functions used to run code inside another process, named by a Windows
+# program or by a script that calls them through .NET's DllImport. Not by anything else:
+# headers and import libraries name them too.
+fn builtin_suspicious_apis() {
+    var r = builtin_rule("SuspiciousAPIs", SEVERITY_MEDIUM, "suspicious,api,windows",
+      "Contains suspicious Windows API references");
+    builtin_text(r, "VirtualAlloc", "Ex");
+    builtin_text(r, "WriteProcess", "Memory");
+    builtin_text(r, "CreateRemote", "Thread");
+    builtin_text(r, "NtUnmapView", "OfSection");
+    builtin_text(r, "Dll", "Import");
+    var plain = cond_expr_and(builtin_is_pe(), cond_expr_and(cond_expr_not(cond_expr_pat(4)), cond_expr_n_of(2)));
+    var dotnet = cond_expr_and(cond_expr_pat(4), cond_expr_n_of(3));
+    return builtin_when(r, cond_expr_or(plain, dotnet));
+}
+
+# The name a library that loads itself from memory exports.
+fn builtin_reflective() {
+    var r = builtin_rule("ReflectiveLoader", SEVERITY_HIGH, "injection,windows",
+      "Windows program that can load itself into another process from memory");
+    builtin_text(r, "Reflective", "Loader");
+    return builtin_when(r, cond_expr_and(builtin_is_pe(), cond_expr_pat(0)));
+}
+
+fn builtin_mimikatz() {
+    var r = builtin_rule("Mimikatz", SEVERITY_HIGH, "credentials,windows",
+      "Commands or parts of the mimikatz password extractor");
+    builtin_nocase(r, "sekur", "lsa::");
+    builtin_nocase(r, "lsa", "dump::");
+    builtin_nocase(r, "kerberos::", "golden");
+    builtin_nocase(r, "privilege::", "debug");
+    builtin_wide(r, "sekur", "lsa");
+    builtin_wide(r, "lsa", "dump");
+    builtin_wide(r, "logon", "passwords");
+    builtin_wide(r, "gentil", "kiwi");
+    return builtin_at_least(r, 2);
+}
+
+# Ransomware removes what a victim could recover from before it encrypts.
+fn builtin_recovery_deletion() {
+    var r = builtin_rule("RecoveryDeletion", SEVERITY_HIGH, "ransomware,windows",
+      "Deletes Windows backups or turns recovery off");
+    builtin_nocase(r, "delete shadows", " /all");
+    builtin_nocase(r, "shadowcopy", " delete");
+    builtin_nocase(r, "delete catalog", " -quiet");
+    builtin_wide(r, "delete shadows", " /all");
+    builtin_wide(r, "shadowcopy", " delete");
+    builtin_wide(r, "delete catalog", " -quiet");
+    builtin_nocase(r, "recoveryenabled", " no");
+    builtin_nocase(r, "bootstatuspolicy", " ignoreallfailures");
+    return builtin_when(r, cond_expr_or(builtin_any(0, 5), cond_expr_and(cond_expr_pat(6), cond_expr_pat(7))));
+}
+
+# A ransom note: what happened to the files, and how to pay or where to write.
+fn builtin_ransom_note() {
+    var r = builtin_rule("RansomwareIndicators", SEVERITY_CRITICAL, "ransomware",
+      "Contains the text of a ransom note");
+    builtin_nocase(r, "files have been", " encrypted");
+    builtin_nocase(r, "files were", " encrypted");
+    builtin_nocase(r, "files are", " encrypted");
+    builtin_nocase(r, "data is stolen", " and encrypted");
+    builtin_nocase(r, "bit", "coin");
+    builtin_nocase(r, "tor", " browser");
+    builtin_nocase(r, ".on", "ion/");
+    return builtin_when(r, cond_expr_and(builtin_any(0, 3), builtin_any(4, 6)));
+}
+
+# ----------------------------------------------------------------
+# Shellcode
+# ----------------------------------------------------------------
+
+# 32 no-operation bytes in a row. Programs and static libraries are left out:
+# assemblers fill the space between functions with the same byte.
+fn builtin_nop_sled() {
+    var r = builtin_rule("NopSled", SEVERITY_HIGH, "shellcode",
+      "Potential NOP sled detected (shellcode indicator)");
+    builtin_add(r, yara_pattern_from_hex(str_from("$"),
+        str_from("90909090909090909090909090909090 90909090909090909090909090909090")));
+    builtin_text(r, "!<ar", "ch>\n");
+    var code = cond_expr_or(cond_expr_or(builtin_is_elf(), builtin_is_pe()), cond_expr_pat(1));
+    return builtin_when(r, cond_expr_and(cond_expr_not(code), cond_expr_pat(0)));
+}
+
+# Add the built-in rules to `engine`.
+fn yara_engine_load_builtin_rules(engine) {
+    yara_engine_add_rule(engine, builtin_eicar());
+    yara_engine_add_rule(engine, builtin_mirai());
+    yara_engine_add_rule(engine, builtin_xz());
+    yara_engine_add_rule(engine, builtin_preload_rootkit());
+    yara_engine_add_rule(engine, builtin_miner());
+    yara_engine_add_rule(engine, builtin_upx());
+    yara_engine_add_rule(engine, builtin_reverse_shell());
+    yara_engine_add_rule(engine, builtin_iot_dropper());
+    yara_engine_add_rule(engine, builtin_cryptojacking());
+    yara_engine_add_rule(engine, builtin_web_shell());
+    yara_engine_add_rule(engine, builtin_encoded_script());
+    yara_engine_add_rule(engine, builtin_powershell());
+    yara_engine_add_rule(engine, builtin_suspicious_apis());
+    yara_engine_add_rule(engine, builtin_reflective());
+    yara_engine_add_rule(engine, builtin_mimikatz());
+    yara_engine_add_rule(engine, builtin_recovery_deletion());
+    yara_engine_add_rule(engine, builtin_ransom_note());
+    yara_engine_add_rule(engine, builtin_nop_sled());
+    return 0;
+}

@@ -35,7 +35,7 @@ Utilities ────────── hex_encode, memmem, str_lower, str_to_c
         │             phylax_read_file (mmap + O_NOFOLLOW), phylax_timestamp
         │
 Analysis ─────────── shannon_entropy, chi_squared, classify_randomness,
-        │             detect_file_type (10 formats), detect_polyglot,
+        │             detect_file_type (10 formats), detect_polyglot, embedded_program,
         │             sha256 (via sigil), escalate_severity, section_entropy
         │
 Strings ──────────── extract_ascii, extract_utf16le, extract_strings
@@ -61,7 +61,9 @@ ELF Parser ───────── parse_elf: 32/64-bit, LE/BE, sections (10
 YARA Engine ──────── Pattern matching (literal, hex, string, nocase),
         │             TOML + .yar parsers, condition AST evaluation,
         │             module conditions (pe.*, elf.*),
-        │             7 built-in rules, Aho-Corasick threshold
+        │             one search pass for all patterns (yara_engine_find)
+        │
+Built-in rules ───── 18 rules (src/rules.cyr, docs/guides/built-in-rules.md)
         │
 Queue ────────────── Binary heap priority queue (O(log n))
         │
@@ -94,13 +96,14 @@ File Path
 ┌─────────────────┐
 │ Binary Analysis  │ ← entropy, chi-squared, magic bytes, SHA-256
 │ detect_file_type │ ← u32 compare (10 formats)
-│ detect_polyglot  │ ← embedded signatures
+│ detect_polyglot  │ ← also opens as a PDF or a ZIP
+│ embedded_program │ ← a whole PE / ELF header inside
 └────────┬────────┘
          │
          ▼
 ┌─────────────────┐
 │ YARA Engine      │ ← pattern matching + condition evaluation
-│ builtin rules    │ ← 7 default detection rules
+│ builtin rules    │ ← 18 default detection rules
 │ module conditions│ ← pe.is_dll, elf.machine, filesize
 │ custom .yar/.toml│ ← user-supplied rules
 └────────┬────────┘

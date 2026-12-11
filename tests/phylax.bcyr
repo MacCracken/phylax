@@ -153,7 +153,19 @@ fn bench_yara_parse_rules() {
     return 0;
 }
 
+# All built-in rules over 64 KiB that match none of them.
+var G_SCAN_BUF = 0;
+
+fn bench_builtin_rules() {
+    yara_engine_scan(get_yara_engine(), G_SCAN_BUF, 65536);
+    return 0;
+}
+
 fn bench_prepare() {
+    G_SCAN_BUF = alloc(65536);
+    for (var k = 0; k < 65536; k = k + 1) { store8(G_SCAN_BUF + k, (k * 7 + (k >> 8) * 13) & 0xff); }
+    get_yara_engine();
+
     var a = alloc(4096);
     var b = alloc(4096);
     for (var i = 0; i < 4096; i = i + 1) {
@@ -201,6 +213,7 @@ fn main() {
     var b16 = bench_new("ssdeep_compare"); bench_run(b16, &bench_ssdeep_compare, 10000); vec_push(benches, b16);
     var b17 = bench_new("tlsh_distance"); bench_run(b17, &bench_tlsh_distance, 10000); vec_push(benches, b17);
     var b18 = bench_new("yara_parse_rules"); bench_run(b18, &bench_yara_parse_rules, 10000); vec_push(benches, b18);
+    var b19 = bench_new("builtin_rules_64k"); bench_run(b19, &bench_builtin_rules, 500); vec_push(benches, b19);
 
     bench_report_all(benches);
     return 0;

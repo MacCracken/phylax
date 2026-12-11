@@ -221,54 +221,130 @@ fn detect_tar(data, data_len) {
     return 0;
 }
 
-# Detect polyglot files — returns a Vec of FileType constants
+# ================================================================
+# One file, two formats
+# ================================================================
+
+# ⚠ A magic number somewhere in a file says nothing. Until 1.4.0 every
+# check here was "the bytes occur anywhere", and the one for PE was the two bytes `MZ`:
+# 209 of the 2,301 files in one /usr/bin were reported as HIGH or CRITICAL
+# polyglots, and 10 of the 16 tools in the first agnos image. Each test below reads the
+# header the magic belongs to, the way a program opening the file would.
+
+# The offset of the first PE image at or after `from`, or -1: an MZ header whose
+# e_lfanew leads to "PE\0\0" and an optional header of a known kind.
+fn find_pe_image(data, len, from) {
+    if (data == 0 || from < 0) { return 0 - 1; }
+    for (var at = from; at + 64 <= len; at = at + 1) {
+        if (load8(data + at) == 0x4D) {
+            if (load8(data + at + 1) == 0x5A) {
+                var sig = at + read_u32_le(data, at + 0x3C);
+                if (sig >= at + 64 && in_bounds(sig, 26, len) == 1) {
+                    var opt = read_u16_le(data, sig + 24);
+                    if (read_u32_le(data, sig) == 0x4550 && (opt == 0x10B || opt == 0x20B)) { return at; }
+                }
+            }
+        }
+    }
+    return 0 - 1;
+}
+
+# The offset of the first ELF header at or after `from`, or -1. The class, byte order,
+# version and header size must agree with each other.
+fn find_elf_image(data, len, from) {
+    if (data == 0 || from < 0) { return 0 - 1; }
+    for (var at = from; at + 52 <= len; at = at + 1) {
+        if (load8(data + at) == 0x7F) {
+            if (read_u32_le(data, at) == 0x464C457F) {
+                var size_at = at + 40;
+                var size = 52;
+                if (load8(data + at + 4) == 2) { size_at = at + 52; size = 64; }
+                if (in_bounds(at, size, len) == 1) {
+                    var header = read_u16_le(data, size_at);
+                    var order = load8(data + at + 5);
+                    if (order == 2) { header = (load8(data + size_at) << 8) | load8(data + size_at + 1); }
+                    if ((order == 1 || order == 2) && load8(data + at + 6) == 1 && header == size) { return at; }
+                }
+            }
+        }
+    }
+    return 0 - 1;
+}
+
+# 1 when a PDF reader would open `data` although it does not start as one: readers take
+# a header anywhere in the first 1024 bytes (PDF Reference 1.7, appendix H, note 13).
+fn opens_as_pdf(data, len) {
+    if (data == 0) { return 0; }
+    var limit = 1024;
+    if (limit > len) { limit = len; }
+    for (var at = 1; at + 6 <= limit; at = at + 1) {
+        if (read_u32_le(data, at) == 0x46445025 && load8(data + at + 4) == 0x2D) {
+            var digit = load8(data + at + 5);
+            if (digit >= 48 && digit <= 57) { return 1; }
+        }
+    }
+    return 0;
+}
+
+# 1 when an unzip program would open `data` although it does not start as a ZIP: the
+# archive is found from its end, so anything may stand in front of it (APPNOTE 4.3.16).
+fn opens_as_zip(data, len) {
+    if (data == 0 || len < 22) { return 0; }
+    var stop = len - 22 - 65535;  # the end record, then a comment of up to 65535 bytes
+    if (stop < 0) { stop = 0; }
+    for (var at = len - 22; at >= stop; at = at - 1) {
+        if (read_u32_le(data, at) == 0x06054B50 && at + 22 + read_u16_le(data, at + 20) == len) {
+            var dir = at - read_u32_le(data, at + 12);
+            if (read_u16_le(data, at + 10) > 0 && in_bounds(dir, 4, at) == 1) {
+                if (read_u32_le(data, dir) == 0x02014B50) { return 1; }
+            }
+        }
+    }
+    return 0;
+}
+
+# A file made to hold other files. What is inside one is not a second format of it.
+fn filetype_is_archive(ft) {
+    if (ft == FILETYPE_ZIP || ft == FILETYPE_GZIP || ft == FILETYPE_TAR) { return 1; }
+    return 0;
+}
+
+# A format that is compressed by design, so its contents look random and that says
+# nothing more than the type does.
+fn filetype_is_compressed(ft) {
+    if (ft == FILETYPE_ZIP || ft == FILETYPE_GZIP || ft == FILETYPE_PNG || ft == FILETYPE_JPEG) { return 1; }
+    return 0;
+}
+
+# The formats `data` opens as: a Vec of FileType constants, more than one for a polyglot.
 fn detect_polyglot(data, len) {
     var types = vec_new();
     var primary = detect_file_type(data, len);
     if (primary != FILETYPE_UNKNOWN) {
         vec_push(types, primary);
     }
-
-    # Embedded signature patterns (search after first 4 bytes)
-    if (len > 8) {
-        var search_start = data + 4;
-        var search_len = len - 4;
-
-        # ELF: 7f 45 4c 46
-        if (primary != FILETYPE_ELF) {
-            var sig_elf = alloc(4);
-            store8(sig_elf, 127); store8(sig_elf + 1, 69); store8(sig_elf + 2, 76); store8(sig_elf + 3, 70);
-            if (memmem(search_start, search_len, sig_elf, 4) >= 0) {
-                vec_push(types, FILETYPE_ELF);
-            }
-        }
-        # PE: 4d 5a
-        if (primary != FILETYPE_PE) {
-            var sig_pe = alloc(2);
-            store8(sig_pe, 77); store8(sig_pe + 1, 90);
-            if (memmem(search_start, search_len, sig_pe, 2) >= 0) {
-                vec_push(types, FILETYPE_PE);
-            }
-        }
-        # PDF: 25 50 44 46
-        if (primary != FILETYPE_PDF) {
-            var sig_pdf = alloc(4);
-            store8(sig_pdf, 37); store8(sig_pdf + 1, 80); store8(sig_pdf + 2, 68); store8(sig_pdf + 3, 70);
-            if (memmem(search_start, search_len, sig_pdf, 4) >= 0) {
-                vec_push(types, FILETYPE_PDF);
-            }
-        }
-        # ZIP: 50 4b 03 04
-        if (primary != FILETYPE_ZIP) {
-            var sig_zip = alloc(4);
-            store8(sig_zip, 80); store8(sig_zip + 1, 75); store8(sig_zip + 2, 3); store8(sig_zip + 3, 4);
-            if (memmem(search_start, search_len, sig_zip, 4) >= 0) {
-                vec_push(types, FILETYPE_ZIP);
-            }
-        }
+    if (primary != FILETYPE_PDF && filetype_is_archive(primary) == 0) {
+        if (opens_as_pdf(data, len) == 1) { vec_push(types, FILETYPE_PDF); }
     }
-
+    if (primary != FILETYPE_ZIP) {
+        if (opens_as_zip(data, len) == 1) { vec_push(types, FILETYPE_ZIP); }
+    }
     return types;
+}
+
+# The type of a whole program inside `data`, or FILETYPE_UNKNOWN. Not looked for where
+# one is normal: programs carry their own kind (a Linux program its vDSO, a Windows
+# installer its tools), and an archive's entries are scanned as files of their own.
+fn embedded_program(data, len) {
+    var primary = detect_file_type(data, len);
+    if (filetype_is_archive(primary) == 1) { return FILETYPE_UNKNOWN; }
+    if (primary != FILETYPE_PE) {
+        if (find_pe_image(data, len, 1) > 0) { return FILETYPE_PE; }
+    }
+    if (primary != FILETYPE_ELF && primary != FILETYPE_UNKNOWN) {
+        if (find_elf_image(data, len, 1) > 0) { return FILETYPE_ELF; }
+    }
+    return FILETYPE_UNKNOWN;
 }
 
 # ================================================================
@@ -318,7 +394,7 @@ fn findings_from_analysis(data, len, analysis, target) {
     var findings = vec_new();
 
     # High entropy check
-    if (is_suspicious_entropy(load64(analysis + 8))) {
+    if (is_suspicious_entropy(load64(analysis + 8)) && filetype_is_compressed(load64(analysis)) == 0) {
         var ent_str = str_from("high_entropy");
         var desc = str_cat(str_from("High entropy detected (threshold: 7.5)"), str_from(""));
         var f = finding_new(target, CATEGORY_SUSPICIOUS, SEVERITY_MEDIUM, ent_str, desc);
@@ -333,6 +409,16 @@ fn findings_from_analysis(data, len, analysis, target) {
         var f = finding_new(target, CATEGORY_EMBEDDED_PAYLOAD, SEVERITY_HIGH,
           str_from("polyglot_file"), poly_desc);
         vec_push(findings, f);
+    }
+
+    # A program inside something else
+    var inner = embedded_program(data, len);
+    if (inner == FILETYPE_PE) {
+        vec_push(findings, finding_new(target, CATEGORY_EMBEDDED_PAYLOAD, SEVERITY_HIGH,
+            str_from("EmbeddedPE"), str_from("Contains an embedded PE executable")));
+    } elif (inner == FILETYPE_ELF) {
+        vec_push(findings, finding_new(target, CATEGORY_EMBEDDED_PAYLOAD, SEVERITY_HIGH,
+            str_from("EmbeddedELF"), str_from("Contains an embedded ELF executable")));
     }
 
     return findings;

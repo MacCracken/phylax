@@ -12,14 +12,14 @@
 
 | Capability | Details |
 |------------|---------|
-| **YARA rules** | Literal and hex patterns; TOML rule format; native .yar parser (a subset of YARA, errors reported by line); All/Any/AtLeast conditions; file size + offset constraints; 7 built-in detection rules |
+| **YARA rules** | Literal and hex patterns; TOML rule format; native .yar parser (a subset of YARA, errors reported by line); All/Any/AtLeast conditions; file size + offset constraints; 18 built-in detection rules, [a starter set](docs/guides/built-in-rules.md) that includes the EICAR test file |
 | **Entropy analysis** | Shannon entropy, chi-squared randomness test, block profiling, suspicious threshold (>7.5 bits/byte) |
 | **Magic bytes** | ELF, PE, Mach-O, PDF, ZIP, GZIP, PNG, JPEG, Script detection |
 | **Binary parsing** | PE headers (sections, imports, exports, Rich header, TLS callbacks, imphash); ELF headers (sections, symbols, DT_NEEDED, security features) |
 | **String extraction** | ASCII + UTF-16 LE with configurable minimum length |
 | **Script analysis** | 6-language classification (PowerShell, VBScript, JavaScript, Python, Batch, Shell) with obfuscation detection |
 | **Similarity hashing** | SSDEEP (context-triggered piecewise) and TLSH (trend locality-sensitive) |
-| **Polyglot detection** | Files matching multiple format signatures |
+| **Polyglot detection** | Files that open as two formats (PDF, ZIP), and whole programs inside other files |
 | **Severity escalation** | Auto-escalation based on combined signals |
 | **Watch mode** | inotify filesystem monitoring with auto-scan |
 | **LLM triage** | Findings sent to hoosh for classification via `/v1/chat/completions` |
@@ -93,6 +93,13 @@ override: `[scan] rules_path` (a `.yar` file), `[scan] max_file_size` (bytes),
 `[hoosh] url`. `phylax status` shows what is in effect. Details:
 [docs/guides/cli-reference.md](docs/guides/cli-reference.md#configuration).
 
+## What it does not detect
+
+phylax finds the EICAR test file, a few well-known Linux threats and common attack
+scripts. It has no signature database and does not unpack compressed files, so it is not a
+replacement for an antivirus scanner. The [full list](docs/guides/built-in-rules.md#what-it-does-not-detect)
+is in the guide.
+
 ## YARA Rules Format
 
 ```toml
@@ -119,8 +126,8 @@ Native `.yar` files go to `--rules` and are checked by `phylax rules validate`; 
 Phylax is written in [Cyrius](https://github.com/MacCracken/cyrius) and compiles to a single static binary.
 
 ```bash
-CYRIUS_DCE=1 cyrius build src/main.cyr build/phylax   # ~0.92 MB static binary (1.3.2)
-for t in tests/*.tcyr; do cyrius test "$t"; done      # 786 assertions across 19 files
+CYRIUS_DCE=1 cyrius build src/main.cyr build/phylax   # ~0.96 MB static binary (1.4.0)
+for t in tests/*.tcyr; do cyrius test "$t"; done      # 976 assertions across 20 files
 for t in tests/*.tcyr; do cyrius test --aarch64 "$t"; done   # the same suite on aarch64 (qemu)
 cyrius bench tests/phylax.bcyr                        # benchmark groups
 ```

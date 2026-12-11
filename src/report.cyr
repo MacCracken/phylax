@@ -162,6 +162,8 @@ fn report_render_json(report) {
         json_v_obj_set(rm, str_from("status"), json_v_str_new(scan_status_name(load64(r + 32))));
         if (load64(r + 32) != SCAN_STATUS_SCANNED) {
             json_v_obj_set(rm, str_from("status_reason"), report_json_str(load64(r + 40)));
+        } else {
+            json_v_obj_set(rm, str_from("file_type"), report_json_str(filetype_name(load64(r + 48))));
         }
 
         var findings_arr = json_v_arr_new();

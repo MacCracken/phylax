@@ -52,8 +52,8 @@ phylax scan [OPTIONS] <PATHS...>
 **Scan Pipeline:**
 
 1. Read file (mmap for > 64KB, alloc+read for smaller)
-2. Binary analysis: entropy, chi-squared, magic bytes, SHA-256
-3. YARA engine: 7 built-in rules + custom rules
+2. Binary analysis: file type, entropy, SHA-256, a second format in the same file, an embedded program
+3. YARA engine: 18 [built-in rules](built-in-rules.md) + custom rules, all searched for in one pass
 4. Severity escalation (entropy+polyglot, executable type, multiple signals)
 5. Archive scanning: uncompressed ZIP and TAR entries (recursive, depth 3). What is not scanned, such as a compressed or encrypted entry, is an INFO finding named `compressed_archive`
 6. Baseline filtering via `.phylax-ignore` (if present)
@@ -62,7 +62,7 @@ phylax scan [OPTIONS] <PATHS...>
 
 | Code | Meaning |
 |------|---------|
-| 0 | Scan complete, no findings at or above threshold |
+| 0 | Scan complete, no findings at or above threshold. An ordinary program exits 0 (since 1.4.0; every ELF and PE file had an INFO finding before) |
 | 1 (default) | Findings at or above severity threshold |
 | N | Custom exit code via `--exit-code` |
 | 2 | Incomplete: something could not be read or nothing was scanned (since 1.3.4), or the rules file could not be used (since 1.3.5) |
@@ -99,7 +99,7 @@ phylax report [OPTIONS] <PATH>
 **Output Formats:**
 
 - **markdown** (default): Pipe-escaped table with findings, severity, and metadata
-- **json**: Machine-readable JSON with all scan results and metadata
+- **json**: Machine-readable JSON with all scan results and metadata. Each scanned target has its `file_type` (`ELF`, `PE`, `Script`, …; `Unknown` when phylax does not know it)
 - **sarif**: SARIF v2.1.0 format for integration with code analysis platforms
 
 Every format lists the targets that were not scanned and why. The exit code is 2 when
@@ -211,16 +211,18 @@ Manage YARA rules: list, validate, or fetch.
 phylax rules list [file]
 ```
 
-List all loaded rules in a table format. If a file is specified, rules from that file are loaded in addition to the 7 built-in rules.
+List all loaded rules in a table format. If a file is specified, rules from that file are loaded in addition to the 18 built-in rules.
 
 **Output:**
 
 ```
-Loaded N rule(s)
+Loaded 18 rule(s)
 
 Name                           | Severity | Tags
 -------------------------------|----------|-----
-SuspiciousMZ                   | MEDIUM   | pe, executable
+EicarTestFile                  | CRITICAL | test
+MiraiBot                       | CRITICAL | botnet, linux
+...
 ```
 
 #### phylax rules validate
@@ -323,7 +325,7 @@ Phylax Threat Detection Engine v1.0.0-rc1
 Status: active
 Timestamp: 2026-04-16 12:00:00
 
-Default rules loaded: 7
+Default rules loaded: 18
 Capabilities: 11
   - file_scan
   - binary_analysis
@@ -396,14 +398,27 @@ and `.yar` rules did not load; see CHANGELOG 1.3.3.)
 
 ## Built-in Rules
 
-Phylax ships with 7 built-in YARA rules:
+18 rules apply to every file. [Built-in rules](built-in-rules.md) lists them with the
+source and the reason for each severity, the false positives measured on clean files, and
+what phylax does not detect.
 
-| Rule | Severity | Description |
-|------|----------|-------------|
-| SuspiciousMZ | MEDIUM | Detects MZ (PE) header at file start |
-| SuspiciousELF | MEDIUM | Detects ELF header at file start |
-| UPXPacked | MEDIUM | Detects UPX-packed binaries (2+ of UPX0/UPX1/UPX! strings) |
-| NopSled | HIGH | Detects 32-byte NOP sled (shellcode indicator) |
-| SuspiciousAPIs | MEDIUM | Detects suspicious Windows API references (VirtualAllocEx, WriteProcessMemory, etc.) |
-| RansomwareIndicators | CRITICAL | Detects ransomware-related strings (encrypt, bitcoin, ransom, etc.) |
-| EmbeddedPE | HIGH | Detects embedded PE executable in files > 512 bytes |
+To check that detection works, scan the [EICAR test
+file](https://www.eicar.org/download-anti-malware-testfile/). It is harmless, and phylax
+reports it as CRITICAL:
+
+```
+[!] eicar.com
+    CRITICAL | EicarTestFile: EICAR anti-malware test file (harmless; it shows that detection works)
+```
+
+What a file is does not count as a finding. To find programs, use a rule of your own:
+
+```
+rule Program {
+  meta:
+    description = "an ELF or PE program"
+    severity = "info"
+  condition:
+    elf.type >= 0 or pe.machine >= 0
+}
+```

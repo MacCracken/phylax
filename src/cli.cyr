@@ -203,8 +203,10 @@ fn run_scan(path, rules_path) {
     var data_len = str_len(data);
     var data_ptr = str_data(data);
 
-    # Step 1: Binary analysis findings
-    var analysis_findings = analyze_findings(data_ptr, data_len, target);
+    # Step 1: Binary analysis: what the file is, and findings
+    var analysis = analyze(data_ptr, data_len);
+    store64(result + 48, load64(analysis));
+    var analysis_findings = findings_from_analysis(data_ptr, data_len, analysis, target);
     var naf = vec_len(analysis_findings);
     for (var i = 0; i < naf; i = i + 1) {
         vec_push(load64(result + 8), vec_get(analysis_findings, i));
@@ -214,7 +216,6 @@ fn run_scan(path, rules_path) {
     yara_scan_into(load64(result + 8), target, engine, data_ptr, data_len);
 
     # Step 3: Severity escalation from analysis context
-    var analysis = analyze(data_ptr, data_len);
     escalate_severity(load64(result + 8), analysis);
 
     # Step 4: Archive scanning (uncompressed ZIP and TAR entries; what cannot be

@@ -9,7 +9,7 @@
 var VERSION = 0;
 
 fn _init_version() {
-    VERSION = str_from("1.3.5");
+    VERSION = str_from("1.4.0");
 }
 
 # ================================================================
@@ -295,6 +295,7 @@ struct ScanResult {
     scanner_version;  # Str
     status;           # SCAN_STATUS_* — no findings means clean only when SCANNED
     status_reason;    # Str — why it was not scanned (0 when it was)
+    file_type;        # FILETYPE_* — what the target is; not a finding (ADR 0003)
 }
 
 var SCAN_STATUS_SCANNED    = 0;
@@ -302,13 +303,14 @@ var SCAN_STATUS_SKIPPED    = 1;  # left out on purpose: too large, not a file, a
 var SCAN_STATUS_UNREADABLE = 2;  # phylax tried and could not read it
 
 fn scan_result_new(target) {
-    var r = alloc(48);
+    var r = alloc(56);
     store64(r, target);
     store64(r + 8, vec_new());
     store64(r + 16, 0);
     store64(r + 24, VERSION);
     store64(r + 32, SCAN_STATUS_SCANNED);
     store64(r + 40, 0);
+    store64(r + 48, FILETYPE_UNKNOWN);
     return r;
 }
 
