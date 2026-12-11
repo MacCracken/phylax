@@ -38,7 +38,7 @@ phylax scan [OPTIONS] <PATHS...>
 - A symlink to a file of 64 KiB or less is followed; a larger one is `[skipped]`
 - FIFOs, sockets and devices are `[skipped]`, never opened
 - A file or directory that cannot be read is `[error]` and makes the exit code 2
-- A rules file that cannot be read, from `--rules` or the config, stops the command before it scans
+- A rules file that cannot be read or has an error, from `--rules` or the config, stops the command before it scans
 
 **Output lines:**
 
@@ -65,7 +65,7 @@ phylax scan [OPTIONS] <PATHS...>
 | 0 | Scan complete, no findings at or above threshold |
 | 1 (default) | Findings at or above severity threshold |
 | N | Custom exit code via `--exit-code` |
-| 2 | Incomplete: something could not be read, including the rules file (since 1.3.5), or nothing was scanned (since 1.3.4) |
+| 2 | Incomplete: something could not be read or nothing was scanned (since 1.3.4), or the rules file could not be used (since 1.3.5) |
 
 Findings win over an incomplete scan. Avoid `--exit-code 2`: it makes the two
 indistinguishable.
@@ -226,14 +226,35 @@ SuspiciousMZ                   | MEDIUM   | pe, executable
 phylax rules validate <FILES...>
 ```
 
-Parse and validate YARA rule files. Supports both .yar and TOML formats.
+Check `.yar` files. Each error is listed with its line, at most one per rule:
+
+```
+[FAIL] custom.yar: 2 error(s)
+    line 6: string is never closed
+    line 10: $z is not defined
+```
+
+A file with an error is not used at all: `scan`, `report`, `watch`, `daemon` and
+`rules list` refuse it.
+
+**Supported syntax.** Anything else is reported as an error (since 1.3.5):
+
+| Part | Supported |
+|------|-----------|
+| File | `rule Name : tags { … }`, `import "…"`, `//` and `/* */` comments |
+| `meta:` | Strings, numbers, `true` / `false`; `description` and `severity` are used |
+| `strings:` | `"text"` with `\\` `\"` `\t` `\n` `\r` `\xHH`, and `nocase` / `ascii`; `{ 4D 5A }` hex bytes; anonymous `$` |
+| `condition:` | `$a`, `all of them`, `any of them`, `N of them`, `and`, `or`, `not`, parentheses, `true` / `false` |
+| | `filesize` compared with a number (`KB`, `MB`, `0x…`) |
+| | `hash.sha256(0, filesize)` compared (`==`, `!=`) with 64 hex digits |
+| | `pe.is_dll`, `pe.is_64bit`, and `pe.machine`, `elf.machine`, `elf.type` compared with a number |
 
 **Exit Codes:**
 
 | Code | Meaning |
 |------|---------|
 | 0 | All files valid |
-| 1 | One or more files failed to parse |
+| 1 | One or more files cannot be read or have an error |
 
 #### phylax rules fetch
 
@@ -244,8 +265,8 @@ phylax rules fetch <URL> [output_file]
 Download YARA rules from a URL and save to a local file.
 
 - Default output: `rules.yar`
-- Validates downloaded rules after saving
-- Supports both .yar and TOML formats
+- Checks the rules after saving; exits 1 when the file has an error (it stays on disk)
+- `.yar` files only
 
 **Examples:**
 
@@ -270,15 +291,17 @@ Import STIX 2.1 JSON threat intelligence. Extracts SHA-256 hash indicators and g
 
 **Behavior:**
 
-- Scans the STIX JSON for 64-character hex strings (SHA-256 hashes)
-- Generates one YARA rule per hash indicator
-- Writes output to `phylax-intel.yar`
+- Finds the SHA-256 hashes in the STIX JSON: runs of exactly 64 hex digits, each one once
+- Generates one YARA rule per hash, which matches the file that has it
+- Writes output to `phylax-intel.yar` in the current directory, replacing it
+- Files imported before 1.3.5 are refused; import the feed again
 
 **Example:**
 
 ```bash
 phylax intel import stix-bundle.json
-# Output: Extracted 42 SHA-256 indicators -> phylax-intel.yar (3,456 bytes)
+# Output: Extracted 42 SHA-256 indicators -> phylax-intel.yar (12297 bytes)
+phylax scan /opt/uploads --rules phylax-intel.yar
 ```
 
 ### phylax status

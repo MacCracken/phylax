@@ -4613,21 +4613,15 @@ fn zip_scan_entries(data, data_len, rules_path, max_depth) {
             # Stored (uncompressed) — scan the embedded file
             if (uncomp_size <= ARCHIVE_MAX_EXPAND) {
                 var entry_data = data + data_offset;
-                var entry_findings = analyze_findings(entry_data, uncomp_size,
-                  scan_target_new(SCAN_TARGET_FILE, str_from("embedded")));
-                # Also run YARA on embedded content (reuse global engine)
-                var engine = get_yara_engine();
-                var yf = yara_engine_scan(engine, entry_data, uncomp_size);
+                var target = scan_target_new(SCAN_TARGET_FILE, str_from("embedded"));
+                var entry_findings = analyze_findings(entry_data, uncomp_size, target);
                 # Merge analysis findings
                 var nef = vec_len(entry_findings);
                 for (var i = 0; i < nef; i = i + 1) {
                     vec_push(findings, vec_get(entry_findings, i));
                 }
-                # Merge YARA findings
-                var nyf = vec_len(yf);
-                for (var i = 0; i < nyf; i = i + 1) {
-                    vec_push(findings, vec_get(yf, i));
-                }
+                # Also run YARA on embedded content (reuse global engine)
+                yara_scan_into(findings, target, get_yara_engine(), entry_data, uncomp_size);
                 # Recursive: check if embedded file is also an archive
                 var etype = detect_file_type(entry_data, uncomp_size);
                 if (etype == FILETYPE_ZIP) {
@@ -4723,12 +4717,8 @@ fn tar_scan_entries(data, data_len, rules_path, max_depth) {
                 var entry_data = data + file_start;
 
                 # Run analysis on embedded file
-                var entry_findings = analyze_findings(entry_data, size,
-                  scan_target_new(SCAN_TARGET_FILE, str_from("tar-embedded")));
-
-                # Run YARA on embedded content (reuse global engine)
-                var engine = get_yara_engine();
-                var yf = yara_engine_scan(engine, entry_data, size);
+                var target = scan_target_new(SCAN_TARGET_FILE, str_from("tar-embedded"));
+                var entry_findings = analyze_findings(entry_data, size, target);
 
                 # Merge analysis findings
                 var nef = vec_len(entry_findings);
@@ -4736,11 +4726,8 @@ fn tar_scan_entries(data, data_len, rules_path, max_depth) {
                     vec_push(findings, vec_get(entry_findings, i));
                 }
 
-                # Merge YARA findings
-                var nyf = vec_len(yf);
-                for (var i = 0; i < nyf; i = i + 1) {
-                    vec_push(findings, vec_get(yf, i));
-                }
+                # Run YARA on embedded content (reuse global engine)
+                yara_scan_into(findings, target, get_yara_engine(), entry_data, size);
 
                 # Recursive: check if embedded file is also an archive
                 var etype = detect_file_type(entry_data, size);
@@ -4824,6 +4811,7 @@ var YARA_EXPR_PE_IS_64BIT  = 13;  # pe.is_64bit (pe.is_pe32 negated, pe.is_pe64)
 var YARA_EXPR_PE_MACHINE   = 14;  # pe.machine == <value>
 var YARA_EXPR_ELF_MACHINE  = 15;  # elf.machine == <value>
 var YARA_EXPR_ELF_TYPE     = 16;  # elf.type == <value>
+var YARA_EXPR_SHA256       = 17;  # hash.sha256(0, filesize) == "<hex>"
 
 # Comparison operators
 var YARA_CMP_LT = 0;
@@ -5053,8 +5041,8 @@ struct ConditionExpr {
     left;       # ptr to ConditionExpr (or 0)
     right;      # ptr to ConditionExpr (or 0)
     pat_index;  # i64 — pattern index (for PAT_MATCH)
-    cmp_op;     # i64 — YARA_CMP_* (for FILESIZE, PAT_COUNT)
-    cmp_value;  # i64 — comparison value
+    cmp_op;     # i64 — YARA_CMP_* (for FILESIZE, PAT_COUNT, SHA256)
+    cmp_value;  # i64 — comparison value (for SHA256, a Str of 64 lowercase hex digits)
     n_count;    # i64 — for N_OF
 }
 
@@ -5146,6 +5134,14 @@ fn cond_expr_elf_type(cmp_op, value) {
     return e;
 }
 
+# `digest` is a Str of 64 lowercase hex digits.
+fn cond_expr_sha256(cmp_op, digest) {
+    var e = cond_expr_new(YARA_EXPR_SHA256);
+    store64(e + 32, cmp_op);
+    store64(e + 40, digest);
+    return e;
+}
+
 # ================================================================
 # YARA Engine — Condition evaluation
 # ================================================================
@@ -5154,7 +5150,8 @@ fn cond_expr_elf_type(cmp_op, value) {
 # data_len: file size for filesize comparisons
 # pe_info: PeInfo ptr (or 0 if not a PE file)
 # elf_info: ElfInfo ptr (or 0 if not an ELF file)
-fn eval_condition(expr, match_info, data_len, pe_info, elf_info) {
+# digest: the data's SHA-256 (a Str of lowercase hex), or 0 when no rule asks for it
+fn eval_condition(expr, match_info, data_len, pe_info, elf_info, digest) {
     if (expr == 0) { return 0; }
 
     var t = load64(expr);
@@ -5173,17 +5170,17 @@ fn eval_condition(expr, match_info, data_len, pe_info, elf_info) {
     }
 
     if (t == YARA_EXPR_AND) {
-        if (eval_condition(load64(expr + 8), match_info, data_len, pe_info, elf_info) == 0) { return 0; }
-        return eval_condition(load64(expr + 16), match_info, data_len, pe_info, elf_info);
+        if (eval_condition(load64(expr + 8), match_info, data_len, pe_info, elf_info, digest) == 0) { return 0; }
+        return eval_condition(load64(expr + 16), match_info, data_len, pe_info, elf_info, digest);
     }
 
     if (t == YARA_EXPR_OR) {
-        if (eval_condition(load64(expr + 8), match_info, data_len, pe_info, elf_info)) { return 1; }
-        return eval_condition(load64(expr + 16), match_info, data_len, pe_info, elf_info);
+        if (eval_condition(load64(expr + 8), match_info, data_len, pe_info, elf_info, digest)) { return 1; }
+        return eval_condition(load64(expr + 16), match_info, data_len, pe_info, elf_info, digest);
     }
 
     if (t == YARA_EXPR_NOT) {
-        if (eval_condition(load64(expr + 8), match_info, data_len, pe_info, elf_info) == 0) { return 1; }
+        if (eval_condition(load64(expr + 8), match_info, data_len, pe_info, elf_info, digest) == 0) { return 1; }
         return 0;
     }
 
@@ -5226,6 +5223,14 @@ fn eval_condition(expr, match_info, data_len, pe_info, elf_info) {
             }
         }
         return cmp_eval(load64(expr + 32), count, load64(expr + 40));
+    }
+
+    if (t == YARA_EXPR_SHA256) {
+        if (digest == 0) { return 0; }
+        var same = 0;
+        if (str_eq(digest, load64(expr + 40))) { same = 1; }
+        if (load64(expr + 32) == YARA_CMP_NE) { return 1 - same; }
+        return same;
     }
 
     # PE module conditions
@@ -5297,10 +5302,16 @@ struct YaraRule {
     cond_expr;    # ConditionExpr ptr (for EXPRESSION type)
     cond_count;   # i64 — for AT_LEAST
     constraints;  # YaraConstraints
+    needs_sha256; # i64 — 1 when the condition compares the file's SHA-256
 }
 
+# The match info of every rule without strings: an empty Vec, never written to.
+# Created with the first rule, so before any scan.
+var G_YARA_NO_STRINGS = 0;
+
 fn yara_rule_new(name) {
-    var r = alloc(72);
+    if (G_YARA_NO_STRINGS == 0) { G_YARA_NO_STRINGS = vec_new(); }
+    var r = alloc(80);
     store64(r, name);
     store64(r + 8, str_from(""));
     store64(r + 16, SEVERITY_MEDIUM);
@@ -5310,6 +5321,7 @@ fn yara_rule_new(name) {
     store64(r + 48, 0);
     store64(r + 56, 0);
     store64(r + 64, yara_constraints_new());
+    store64(r + 72, 0);
     return r;
 }
 
@@ -5321,6 +5333,14 @@ fn yara_rule_new(name) {
 # Returns: 1 if rule fires, 0 otherwise
 # pe_info/elf_info: parsed module data (0 if not applicable)
 fn yara_rule_matches(rule, data, data_len, pe_info, elf_info) {
+    var digest = 0;
+    if (load64(rule + 72) == 1) { digest = file_sha256(data, data_len); }
+    return yara_rule_matches_digest(rule, data, data_len, pe_info, elf_info, digest);
+}
+
+# The same with the data's SHA-256 already at hand (see eval_condition), so a scan
+# hashes a file once however many rules compare it.
+fn yara_rule_matches_digest(rule, data, data_len, pe_info, elf_info, digest) {
     # Check constraints first
     var c = load64(rule + 64);
     if (load64(c) > 0) {
@@ -5335,8 +5355,9 @@ fn yara_rule_matches(rule, data, data_len, pe_info, elf_info) {
         # No patterns — condition might be filesize-only or module-only
         if (load64(rule + 40) == YARA_COND_EXPRESSION) {
             if (load64(rule + 48) != 0) {
-                var empty_info = vec_new();
-                return eval_condition(load64(rule + 48), empty_info, data_len, pe_info, elf_info);
+                # One shared empty Vec: an imported indicator list is thousands of
+                # rules without strings, each evaluated on every file.
+                return eval_condition(load64(rule + 48), G_YARA_NO_STRINGS, data_len, pe_info, elf_info, digest);
             }
         }
         return 0;
@@ -5383,7 +5404,7 @@ fn yara_rule_matches(rule, data, data_len, pe_info, elf_info) {
     }
     if (load64(rule + 40) == YARA_COND_EXPRESSION) {
         if (load64(rule + 48) != 0) {
-            return eval_condition(load64(rule + 48), match_info, data_len, pe_info, elf_info);
+            return eval_condition(load64(rule + 48), match_info, data_len, pe_info, elf_info, digest);
         }
     }
 
@@ -5417,17 +5438,20 @@ fn yara_finding_new(rule) {
 # ================================================================
 
 struct YaraEngine {
-    rules;  # Vec of YaraRule
+    rules;         # Vec of YaraRule
+    needs_sha256;  # i64 — 1 when some rule compares the file's SHA-256
 }
 
 fn yara_engine_new() {
-    var e = alloc(8);
+    var e = alloc(16);
     store64(e, vec_new());
+    store64(e + 8, 0);
     return e;
 }
 
 fn yara_engine_add_rule(engine, rule) {
     vec_push(load64(engine), rule);
+    if (load64(rule + 72) == 1) { store64(engine + 8, 1); }
 }
 
 fn yara_engine_rule_count(engine) {
@@ -5450,10 +5474,12 @@ fn yara_engine_scan(engine, data, data_len) {
     if (ft == FILETYPE_ELF) {
         elf_info = parse_elf(data, data_len);
     }
+    var digest = 0;
+    if (load64(engine + 8) == 1) { digest = file_sha256(data, data_len); }
 
     for (var i = 0; i < nrules; i = i + 1) {
         var rule = vec_get(load64(engine), i);
-        if (yara_rule_matches(rule, data, data_len, pe_info, elf_info)) {
+        if (yara_rule_matches_digest(rule, data, data_len, pe_info, elf_info, digest)) {
             var finding = yara_finding_new(rule);
 
             # Collect match offsets for the first matching pattern
@@ -5471,6 +5497,24 @@ fn yara_engine_scan(engine, data, data_len) {
         }
     }
     return findings;
+}
+
+# Scan `data` and push each match onto `out` as a ThreatFinding against `target`: the
+# record `scan`, the reports and the daemon read.
+#
+# ⚠ Never push what yara_engine_scan returns into a findings Vec. A YaraFinding is a
+# different record: until 1.3.5 the archive scanners did, so a match inside a ZIP or
+# TAR was printed with a Vec's memory as its rule name.
+fn yara_scan_into(out, target, engine, data, data_len) {
+    var matches = yara_engine_scan(engine, data, data_len);
+    var n = vec_len(matches);
+    for (var i = 0; i < n; i = i + 1) {
+        var m = vec_get(matches, i);
+        var f = finding_new(target, CATEGORY_CUSTOM_RULE, load64(m + 16), load64(m), load64(m + 8));
+        store64(f + 48, clock_epoch_secs());
+        vec_push(out, f);
+    }
+    return n;
 }
 
 # ================================================================
@@ -5704,6 +5748,9 @@ var YAR_TOK_TRUE       = 31;  # "true"
 var YAR_TOK_FALSE      = 32;  # "false"
 var YAR_TOK_AT         = 33;  # "at"
 var YAR_TOK_DOT        = 34;  # "."
+var YAR_TOK_MINUS      = 35;  # "-" (a negative number in meta)
+var YAR_TOK_COMMA      = 36;  # ","
+var YAR_TOK_BAD        = 37;  # not a token; the value says what is wrong with it
 
 # Lexer state
 struct YarLexer {
@@ -5711,63 +5758,56 @@ struct YarLexer {
     pos;    # i64 — current position
     len;    # i64 — source length
     sdata;  # ptr — raw source bytes
+    open;   # i64 — 1 when a block comment is never closed
 }
 
 fn yar_lexer_new(src) {
-    var l = alloc(32);
+    var l = alloc(40);
     store64(l, src);
     store64(l + 8, 0);
     store64(l + 16, str_len(src));
     store64(l + 24, str_data(src));
+    store64(l + 32, 0);
     return l;
+}
+
+# The byte `ahead` of the current position, or 0 past the end.
+fn yar_peek(lex, ahead) {
+    var at = load64(lex + 8) + ahead;
+    if (at >= load64(lex + 16)) { return 0; }
+    return load8(load64(lex + 24) + at);
 }
 
 # Skip whitespace and comments
 fn yar_skip_ws(lex) {
     while (load64(lex + 8) < load64(lex + 16)) {
-        var ch = load8(load64(lex + 24) + load64(lex + 8));
+        var ch = yar_peek(lex, 0);
         if (ch == 32 || ch == 9 || ch == 10 || ch == 13) {
             store64(lex + 8, load64(lex + 8) + 1);
-        } else {
-            if (ch == 47) {  # '/'
-                if (load64(lex + 8) + 1 < load64(lex + 16)) {
-                    var next = load8(load64(lex + 24) + load64(lex + 8) + 1);
-                    if (next == 47) {
-                        # // line comment
-                        store64(lex + 8, load64(lex + 8) + 2);
-                        while (load64(lex + 8) < load64(lex + 16)) {
-                            if (load8(load64(lex + 24) + load64(lex + 8)) == 10) {
-                                store64(lex + 8, load64(lex + 8) + 1);
-                                store64(lex + 8, load64(lex + 8));  # continue outer
-                                return yar_skip_ws(lex);  # restart
-                            }
-                            store64(lex + 8, load64(lex + 8) + 1);
-                        }
-                    } else {
-                        if (next == 42) {
-                            # /* block comment */
-                            store64(lex + 8, load64(lex + 8) + 2);
-                            while (load64(lex + 8) + 1 < load64(lex + 16)) {
-                                if (load8(load64(lex + 24) + load64(lex + 8)) == 42) {
-                                    if (load8(load64(lex + 24) + load64(lex + 8) + 1) == 47) {
-                                        store64(lex + 8, load64(lex + 8) + 2);
-                                        return yar_skip_ws(lex);  # restart
-                                    }
-                                }
-                                store64(lex + 8, load64(lex + 8) + 1);
-                            }
-                        } else {
-                            return 0;  # not a comment
-                        }
-                    }
-                } else {
-                    return 0;
-                }
-            } else {
+        } elif (ch == 47 && yar_peek(lex, 1) == 47) {
+            # // line comment
+            while (load64(lex + 8) < load64(lex + 16) && yar_peek(lex, 0) != 10) {
+                store64(lex + 8, load64(lex + 8) + 1);
+            }
+        } elif (ch == 47 && yar_peek(lex, 1) == 42) {
+            # /* block comment */. One that is never closed would hide the rest of the
+            # file, so it stops here and the parser reports it.
+            var start = load64(lex + 8);
+            store64(lex + 8, start + 2);
+            while (load64(lex + 8) < load64(lex + 16) && (yar_peek(lex, 0) != 42 || yar_peek(lex, 1) != 47)) {
+                store64(lex + 8, load64(lex + 8) + 1);
+            }
+            if (load64(lex + 8) >= load64(lex + 16)) {
+                store64(lex + 8, start);
+                store64(lex + 32, 1);
                 return 0;
             }
+            store64(lex + 8, load64(lex + 8) + 2);
+        } else {
+            return 0;
         }
     }
+    return 0;
 }
 
 # Token struct
@@ -5775,13 +5815,15 @@ struct YarToken {
     tok_type;  # i64 — YAR_TOK_*
     value;     # Str — text value
     num_val;   # i64 — numeric value (for NUMBER)
+    pos;       # i64 — where it starts in the source
 }
 
 fn yar_token_new(tok_type, value) {
-    var t = alloc(24);
+    var t = alloc(32);
     store64(t, tok_type);
     store64(t + 8, value);
     store64(t + 16, 0);
+    store64(t + 24, 0);
     return t;
 }
 
@@ -5812,6 +5854,19 @@ fn yar_is_digit(ch) {
 # .yar rule ever loaded intact. Tested in tests/test_yara.tcyr.
 fn yar_next_token(lex) {
     yar_skip_ws(lex);
+    var start = load64(lex + 8);
+    var tok = yar_lex_token(lex);
+    store64(tok + 24, start);
+    return tok;
+}
+
+# The token at the current position (whitespace already skipped).
+fn yar_lex_token(lex) {
+    if (load64(lex + 32) == 1) {
+        store64(lex + 32, 0);
+        store64(lex + 8, load64(lex + 16));
+        return yar_token_new(YAR_TOK_BAD, str_from("comment is never closed"));
+    }
     if (load64(lex + 8) >= load64(lex + 16)) {
         return yar_token_new(YAR_TOK_EOF, str_from(""));
     }
@@ -5825,6 +5880,8 @@ fn yar_next_token(lex) {
     if (ch == 41)  { store64(lex + 8, load64(lex + 8) + 1); return yar_token_new(YAR_TOK_RPAREN, str_from(")")); }
     if (ch == 58)  { store64(lex + 8, load64(lex + 8) + 1); return yar_token_new(YAR_TOK_COLON, str_from(":")); }
     if (ch == 46)  { store64(lex + 8, load64(lex + 8) + 1); return yar_token_new(YAR_TOK_DOT, str_from(".")); }
+    if (ch == 45)  { store64(lex + 8, load64(lex + 8) + 1); return yar_token_new(YAR_TOK_MINUS, str_from("-")); }
+    if (ch == 44)  { store64(lex + 8, load64(lex + 8) + 1); return yar_token_new(YAR_TOK_COMMA, str_from(",")); }
 
     # Two-char operators
     if (ch == 60) {  # '<'
@@ -5892,76 +5949,10 @@ fn yar_next_token(lex) {
     }
 
     # String literal "..."
-    if (ch == 34) {  # '"'
-        store64(lex + 8, load64(lex + 8) + 1);
-        var start = load64(lex + 8);
-        while (load64(lex + 8) < load64(lex + 16)) {
-            var c = load8(load64(lex + 24) + load64(lex + 8));
-            if (c == 34) {
-                var sval = str_substr(load64(lex), start, load64(lex + 8));
-                store64(lex + 8, load64(lex + 8) + 1);  # skip closing quote
-                return yar_token_new(YAR_TOK_STRING_LIT, sval);
-            }
-            if (c == 92) {  # backslash escape
-                store64(lex + 8, load64(lex + 8) + 2);
-            } else {
-                store64(lex + 8, load64(lex + 8) + 1);
-            }
-        }
-        # Unterminated string
-        var sval = str_substr(load64(lex), start, load64(lex + 8));
-        return yar_token_new(YAR_TOK_STRING_LIT, sval);
-    }
+    if (ch == 34) { return yar_lex_string(lex); }
 
     # Number literal
-    if (yar_is_digit(ch)) {
-        var start = load64(lex + 8);
-        var val = 0;
-        # Check for hex prefix 0x
-        if (ch == 48) {
-            if (load64(lex + 8) + 1 < load64(lex + 16)) {
-                var nx = load8(load64(lex + 24) + load64(lex + 8) + 1);
-                if (nx == 120 || nx == 88) {  # 'x' or 'X'
-                    store64(lex + 8, load64(lex + 8) + 2);
-                    while (load64(lex + 8) < load64(lex + 16)) {
-                        var d = hex_digit_value(load8(load64(lex + 24) + load64(lex + 8)));
-                        if (d < 0) {
-                            var tok = yar_token_new(YAR_TOK_NUMBER,
-                              str_substr(load64(lex), start, load64(lex + 8)));
-                            store64(tok + 16, val);
-                            return tok;
-                        }
-                        val = (val << 4) | d;
-                        store64(lex + 8, load64(lex + 8) + 1);
-                    }
-                    var tok = yar_token_new(YAR_TOK_NUMBER, str_substr(load64(lex), start, load64(lex + 8)));
-                    store64(tok + 16, val);
-                    return tok;
-                }
-            }
-        }
-        while (load64(lex + 8) < load64(lex + 16)) {
-            var d = load8(load64(lex + 24) + load64(lex + 8));
-            if (d >= 48) {
-                if (d <= 57) {
-                    val = val * 10 + (d - 48);
-                    store64(lex + 8, load64(lex + 8) + 1);
-                } else {
-                    var tok = yar_token_new(YAR_TOK_NUMBER, str_substr(load64(lex), start, load64(lex + 8)));
-                    store64(tok + 16, val);
-                    return tok;
-                }
-            } else {
-                var tok = yar_token_new(YAR_TOK_NUMBER, str_substr(load64(lex), start, load64(lex + 8)));
-                store64(tok + 16, val);
-                return tok;
-            }
-        }
-        # Handle suffix multipliers (KB, MB)
-        var tok = yar_token_new(YAR_TOK_NUMBER, str_substr(load64(lex), start, load64(lex + 8)));
-        store64(tok + 16, val);
-        return tok;
-    }
+    if (yar_is_digit(ch)) { return yar_lex_number(lex); }
 
     # Identifier or keyword
     if (yar_is_alpha(ch)) {
@@ -5979,9 +5970,93 @@ fn yar_next_token(lex) {
         return yar_classify_keyword(word);
     }
 
-    # Unknown character — skip
+    # Not a character of any token phylax knows.
     store64(lex + 8, load64(lex + 8) + 1);
-    return yar_token_new(YAR_TOK_IDENT, str_from("?"));
+    if (ch == 47) { return yar_token_new(YAR_TOK_BAD, str_from("regular expressions (/.../) are not supported")); }
+    var what = str_cat(str_from("unexpected "), yar_char_name(ch));
+    return yar_token_new(YAR_TOK_BAD, what);
+}
+
+# How an error message shows one source byte: 'x', or its value when not printable.
+fn yar_char_name(ch) {
+    if (ch < 32 || ch > 126) { return str_cat(str_from("byte "), str_from_int(ch)); }
+    var buf = alloc(3);
+    store8(buf, 39);
+    store8(buf + 1, ch);
+    store8(buf + 2, 39);
+    return str_new(buf, 3);
+}
+
+# A "..." literal, with its escapes decoded: \" \\ \t \n \r \xHH. It must close on
+# the line it opens on.
+#
+# ⚠ Until 1.3.5 the backslashes stayed in the pattern, so "C:\\temp" searched for two
+# of them and never matched, and an unclosed quote swallowed the rest of the file.
+fn yar_lex_string(lex) {
+    store64(lex + 8, load64(lex + 8) + 1);  # opening quote
+    var sb = str_builder_new();
+    while (load64(lex + 8) < load64(lex + 16)) {
+        var c = yar_peek(lex, 0);
+        if (c == 10 || c == 13) { return yar_token_new(YAR_TOK_BAD, str_from("string is never closed")); }
+        store64(lex + 8, load64(lex + 8) + 1);
+        if (c == 34) { return yar_token_new(YAR_TOK_STRING_LIT, str_builder_build(sb)); }
+        if (c == 92) {
+            c = yar_lex_escape(lex);
+            if (c < 0) { return yar_token_new(YAR_TOK_BAD, str_from("unknown escape in a string")); }
+        }
+        str_builder_add_byte(sb, c);
+    }
+    return yar_token_new(YAR_TOK_BAD, str_from("string is never closed"));
+}
+
+# The byte an escape stands for (the backslash is already consumed), or -1.
+fn yar_lex_escape(lex) {
+    var e = yar_peek(lex, 0);
+    if (e == 120) {  # \xHH
+        var hi = hex_digit_value(yar_peek(lex, 1));
+        var lo = hex_digit_value(yar_peek(lex, 2));
+        if (hi < 0 || lo < 0) { return 0 - 1; }
+        store64(lex + 8, load64(lex + 8) + 3);
+        return (hi << 4) | lo;
+    }
+    store64(lex + 8, load64(lex + 8) + 1);
+    if (e == 34 || e == 92) { return e; }
+    if (e == 116) { return 9; }   # \t
+    if (e == 110) { return 10; }  # \n
+    if (e == 114) { return 13; }  # \r
+    return 0 - 1;
+}
+
+# A decimal or 0x number. One that does not fit an i64 is refused, not wrapped.
+fn yar_lex_number(lex) {
+    var start = load64(lex + 8);
+    var val = 0;
+    var digits = 0;
+    var base = 10;
+    var most = 18;
+    if (yar_peek(lex, 0) == 48 && (yar_peek(lex, 1) == 120 || yar_peek(lex, 1) == 88)) {
+        base = 16;
+        most = 15;
+        store64(lex + 8, start + 2);
+    }
+    var more = 1;
+    while (more == 1) {
+        var d = 0 - 1;
+        if (load64(lex + 8) < load64(lex + 16)) { d = hex_digit_value(yar_peek(lex, 0)); }
+        if (d < 0 || d >= base) { more = 0; }
+        else {
+            val = val * base + d;
+            if (digits > 0 || d > 0) { digits = digits + 1; }  # leading zeros do not count
+            store64(lex + 8, load64(lex + 8) + 1);
+        }
+    }
+    if (digits > most) { return yar_token_new(YAR_TOK_BAD, str_from("number is too large")); }
+    if (base == 16 && load64(lex + 8) == start + 2) {
+        return yar_token_new(YAR_TOK_BAD, str_from("0x without any digits"));
+    }
+    var tok = yar_token_new(YAR_TOK_NUMBER, str_substr(load64(lex), start, load64(lex + 8)));
+    store64(tok + 16, val);
+    return tok;
 }
 
 # Classify an identifier as a keyword or plain identifier
@@ -6012,19 +6087,45 @@ fn yar_classify_keyword(word) {
 # YARA Parser — .yar syntax parser
 # ================================================================
 
+#
+# ⚠ Every construct is either applied as written or reported. Until 1.3.5 the parser
+# skipped what it did not know and, inside a condition, took it as TRUE: a regex or a
+# hex wildcard never matched, `uint16(0) == 0x5A4D` matched every file, and
+# `phylax rules validate` called all of them valid. There is no "skip unknown" here:
+# a new construct gets support or a yar_fail.
+
+# Deepest nesting of parentheses and `not` in one condition, and the most terms:
+# both bound the recursion that evaluates it, on every file scanned.
+var YAR_MAX_DEPTH = 100;
+var YAR_MAX_TERMS = 5000;
+
 struct YarParser {
     lex;          # YarLexer
     current;      # YarToken — current lookahead token
     patterns;     # Vec of YaraPattern (current rule)
-    pattern_map;  # map from pattern id str -> index
+    pattern_map;  # map from pattern id str -> index + 1
+    errors;       # Vec of Str — "line N: what is wrong"
+    failed;       # i64 — 1 once the current rule has an error
+    depth;        # i64 — condition nesting
+    line;         # i64 — line number at line_pos (errors only move forward)
+    line_pos;     # i64
+    terms;        # i64 — condition terms so far
+    hashed;       # i64 — 1 when the current rule compares the file's SHA-256
 }
 
-fn yar_parser_new(src) {
-    var p = alloc(32);
+fn yar_parser_new(src, errors) {
+    var p = alloc(88);
     store64(p, yar_lexer_new(src));
     store64(p + 8, yar_next_token(load64(p)));
     store64(p + 16, vec_new());
-    store64(p + 24, map_new_str());  # pattern id (a Str: "$a") -> index
+    store64(p + 24, map_new_str());  # pattern id (a Str: "$a") -> index + 1
+    store64(p + 32, errors);
+    store64(p + 40, 0);
+    store64(p + 48, 0);
+    store64(p + 56, 1);
+    store64(p + 64, 0);
+    store64(p + 72, 0);
+    store64(p + 80, 0);
     return p;
 }
 
@@ -6033,124 +6134,181 @@ fn yar_advance(parser) {
     return load64(parser + 8);
 }
 
-fn yar_expect(parser, tok_type) {
-    if (load64(load64(parser + 8)) == tok_type) {
-        var tok = load64(parser + 8);
-        yar_advance(parser);
-        return tok;
-    }
-    return 0;  # unexpected token
+# The type of the current token.
+fn yar_at(parser) {
+    return load64(load64(parser + 8));
 }
 
-# Parse a size value with optional KB/MB suffix
-fn yar_parse_size(parser) {
+# 1 when the current token is the plain word `word` (a cstr).
+fn yar_at_word(parser, word) {
+    if (yar_at(parser) != YAR_TOK_IDENT) { return 0; }
+    return str_eq(load64(load64(parser + 8) + 8), str_from(word));
+}
+
+# Record `msg` (a Str) against the current token's line. One error per rule: what
+# follows the first one is usually its consequence. Returns 0.
+fn yar_fail(parser, msg) {
+    if (load64(parser + 40) == 1) { return 0; }
+    store64(parser + 40, 1);
     var tok = load64(parser + 8);
-    if (load64(tok) != YAR_TOK_NUMBER) { return 0; }
-    var val = load64(tok + 16);
-    yar_advance(parser);
-    # Check for KB/MB suffix
-    if (load64(load64(parser + 8)) == YAR_TOK_IDENT) {
-        if (str_eq(load64(load64(parser + 8) + 8), str_from("KB"))) {
-            val = val * 1024;
-            yar_advance(parser);
-        } else {
-            if (str_eq(load64(load64(parser + 8) + 8), str_from("MB"))) {
-                val = val * 1024 * 1024;
-                yar_advance(parser);
-            }
-        }
+    if (load64(tok) == YAR_TOK_BAD) { msg = load64(tok + 8); }
+
+    var lex = load64(parser);
+    var line = load64(parser + 56);
+    var pos = load64(parser + 64);
+    while (pos < load64(tok + 24)) {
+        if (load8(load64(lex + 24) + pos) == 10) { line = line + 1; }
+        pos = pos + 1;
     }
+    store64(parser + 56, line);
+    store64(parser + 64, pos);
+
+    var full = str_cat(str_from("line "), str_from_int(line));
+    vec_push(load64(parser + 32), str_cat(str_cat(full, str_from(": ")), msg));
+    return 0;
+}
+
+# How an error message shows the current token.
+fn yar_found(parser) {
+    if (yar_at(parser) == YAR_TOK_EOF) { return str_from("the end of the file"); }
+    if (yar_at(parser) == YAR_TOK_STRING_LIT) { return str_from("a string"); }
+    var q = str_cat(str_from("'"), load64(load64(parser + 8) + 8));
+    return str_cat(q, str_from("'"));
+}
+
+# "expected <what>, found <current token>". Returns 0.
+fn yar_unexpected(parser, what) {
+    var msg = str_cat(str_from("expected "), str_from(what));
+    return yar_fail(parser, str_cat(str_cat(msg, str_from(", found ")), yar_found(parser)));
+}
+
+# "<current token> is not supported <where>". Returns 0.
+fn yar_unsupported(parser, where) {
+    return yar_fail(parser, str_cat(yar_found(parser), str_cat(str_from(" is not supported "), str_from(where))));
+}
+
+# Consume a `tok_type`. Returns 1, or 0 after reporting that `what` was expected.
+fn yar_expect(parser, tok_type, what) {
+    if (yar_at(parser) != tok_type) { return yar_unexpected(parser, what); }
+    yar_advance(parser);
+    return 1;
+}
+
+# Parse a number with an optional KB/MB suffix
+fn yar_parse_size(parser) {
+    if (yar_at(parser) != YAR_TOK_NUMBER) { return yar_unexpected(parser, "a number"); }
+    var val = load64(load64(parser + 8) + 16);
+    yar_advance(parser);
+    if (yar_at_word(parser, "KB") == 1) { val = val * 1024; yar_advance(parser); }
+    elif (yar_at_word(parser, "MB") == 1) { val = val * 1024 * 1024; yar_advance(parser); }
     return val;
 }
 
-# Parse the strings section
+# Parse the strings section into parser.patterns. Returns 1, or 0 after an error.
 fn yar_parse_strings(parser) {
-    store64(parser + 16, vec_new());
-    # Str-keyed: pattern ids are Strs ("$a"). Until 1.3.3 this was map_new(),
-    # a cstr-keyed map, so a Str key hashed its header's bytes and no `$name`
-    # in a condition ever resolved (only the first string, via the index-0
-    # fallback below). `$a and $b` therefore never matched.
-    store64(parser + 24, map_new_str());
+    if (yar_expect(parser, YAR_TOK_COLON, "':' after 'strings'") == 0) { return 0; }
+    if (yar_at(parser) != YAR_TOK_DOLLAR) { return yar_unexpected(parser, "a string such as $a"); }
 
-    # Expect "strings" ":"
-    # "strings" was already consumed; expect ":"
-    yar_expect(parser, YAR_TOK_COLON);
-
-    var idx = 0;
-    while (load64(load64(parser + 8)) == YAR_TOK_DOLLAR) {
+    while (yar_at(parser) == YAR_TOK_DOLLAR) {
         var pat_id = load64(load64(parser + 8) + 8);
+        # A bare `$` is anonymous: it counts for "them" and has no name to look up.
+        if (str_len(pat_id) > 1) {
+            if (map_get(load64(parser + 24), pat_id) != 0) {
+                return yar_fail(parser, str_cat(pat_id, str_from(" is defined twice")));
+            }
+            # Str-keyed: pattern ids are Strs ("$a"). Until 1.3.3 this was map_new(),
+            # a cstr-keyed map, so a Str key hashed its header's bytes and no `$name`
+            # in a condition ever resolved. Index + 1, because map_get answers 0 for
+            # a missing key.
+            map_set(load64(parser + 24), pat_id, vec_len(load64(parser + 16)) + 1);
+        }
         yar_advance(parser);
-        yar_expect(parser, YAR_TOK_EQ);
+        if (yar_expect(parser, YAR_TOK_EQ, "'='") == 0) { return 0; }
 
         var pat = 0;
-        if (load64(load64(parser + 8)) == YAR_TOK_STRING_LIT) {
-            pat = yara_pattern_from_string(pat_id, load64(load64(parser + 8) + 8));
-            yar_advance(parser);
+        if (yar_at(parser) == YAR_TOK_STRING_LIT) {
+            pat = yar_parse_text(parser, pat_id);
+        } elif (yar_at(parser) == YAR_TOK_LBRACE) {
+            pat = yar_parse_hex(parser, pat_id);
         } else {
-            if (load64(load64(parser + 8)) == YAR_TOK_LBRACE) {
-                # Hex block: { XX XX XX }
-                yar_advance(parser);  # skip '{'
-                var hex_str = str_from("");
-                while (load64(load64(parser + 8)) != YAR_TOK_RBRACE) {
-                    if (load64(load64(parser + 8)) == YAR_TOK_EOF) {
-                        return 0;  # error
-                    }
-                    hex_str = str_cat(hex_str, load64(load64(parser + 8) + 8));
-                    if (load64(load64(parser + 8)) == YAR_TOK_NUMBER |
-                      load64(load64(parser + 8)) == YAR_TOK_IDENT) {
-                        hex_str = str_cat(hex_str, str_from(" "));
-                    }
-                    yar_advance(parser);
-                }
-                yar_advance(parser);  # skip '}'
-                pat = yara_pattern_from_hex(pat_id, hex_str);
-            } else {
-                # Unknown pattern type — skip
-                yar_advance(parser);
-            }
+            return yar_unexpected(parser, "a \"text\" or { hex } string");
         }
-
-        if (pat != 0) {
-            # Check for modifiers: nocase, ascii, wide
-            while (load64(load64(parser + 8)) == YAR_TOK_IDENT) {
-                if (str_eq(load64(load64(parser + 8) + 8), str_from("nocase"))) {
-                    store64(pat + 40, 1);
-                    yar_advance(parser);
-                } else {
-                    if (str_eq(load64(load64(parser + 8) + 8), str_from("ascii"))) {
-                        yar_advance(parser);  # skip, default is ascii
-                    } else {
-                        if (str_eq(load64(load64(parser + 8) + 8), str_from("wide"))) {
-                            yar_advance(parser);  # acknowledged but not fully supported
-                        } else {
-                            store64(parser + 8, load64(parser + 8));  # stop modifier parsing
-                            var dummy = 0;
-                            dummy = 1;  # force break from while
-                            return 0;
-                        }
-                    }
-                }
-            }
-
-            vec_push(load64(parser + 16), pat);
-            map_set(load64(parser + 24), pat_id, idx);
-            idx = idx + 1;
-        }
+        if (pat == 0) { return 0; }
+        vec_push(load64(parser + 16), pat);
     }
+    return 1;
 }
 
-# Parse condition expression (recursive descent)
-fn yar_parse_condition(parser) {
-    # Expect "condition" ":"
-    yar_expect(parser, YAR_TOK_COLON);
-    return yar_parse_or_expr(parser);
+# A "text" string and its modifiers. Returns the pattern, or 0 after an error.
+fn yar_parse_text(parser, pat_id) {
+    var text = load64(load64(parser + 8) + 8);
+    if (str_len(text) == 0) { return yar_fail(parser, str_from("empty string")); }
+    var pat = yara_pattern_from_string(pat_id, text);
+    yar_advance(parser);
+    while (yar_at_modifier(parser) == 1) {
+        if (yar_at_word(parser, "nocase") == 1) { store64(pat + 40, 1); }
+        elif (yar_at_word(parser, "ascii") == 0) { return yar_unsupported(parser, "as a string modifier"); }
+        yar_advance(parser);
+    }
+    return pat;
 }
 
+# 1 at a YARA string modifier, supported here or not. Any other word ends the string.
+fn yar_at_modifier(parser) {
+    if (yar_at_word(parser, "nocase") == 1 || yar_at_word(parser, "ascii") == 1) { return 1; }
+    if (yar_at_word(parser, "wide") == 1 || yar_at_word(parser, "fullword") == 1) { return 1; }
+    if (yar_at_word(parser, "xor") == 1 || yar_at_word(parser, "private") == 1) { return 1; }
+    if (yar_at_word(parser, "base64") == 1 || yar_at_word(parser, "base64wide") == 1) { return 1; }
+    return 0;
+}
+
+# A { 4D 5A } string. Returns the pattern, or 0 after an error. Read from the source
+# rather than from tokens, which would cut "4D" into a number and a word.
+fn yar_parse_hex(parser, pat_id) {
+    var lex = load64(parser);  # just past the '{'
+    var open_tok = load64(parser + 8);
+    var sb = str_builder_new();
+    var digits = 0;
+    yar_skip_ws(lex);
+    while (hex_digit_value(yar_peek(lex, 0)) >= 0) {
+        str_builder_add_byte(sb, yar_peek(lex, 0));
+        digits = digits + 1;
+        store64(lex + 8, load64(lex + 8) + 1);
+        yar_skip_ws(lex);
+    }
+
+    if (yar_peek(lex, 0) != 125) {
+        var at = load64(lex + 8);
+        var ch = yar_peek(lex, 0);
+        var msg = str_cat(str_from("unexpected "), str_cat(yar_char_name(ch), str_from(" in a hex string")));
+        if (ch == 63) { msg = str_from("wildcards (??) are not supported in a hex string"); }
+        if (ch == 91) { msg = str_from("jumps ([n-m]) are not supported in a hex string"); }
+        if (ch == 40) { msg = str_from("alternatives (a | b) are not supported in a hex string"); }
+        if (at >= load64(lex + 16) || load64(lex + 32) == 1) {
+            msg = str_from("hex string is never closed");
+            at = load64(open_tok + 24);
+        }
+        var bad = yar_token_new(YAR_TOK_BAD, msg);
+        store64(bad + 24, at);
+        store64(parser + 8, bad);
+        return yar_fail(parser, msg);
+    }
+    if (digits == 0) { return yar_fail(parser, str_from("empty hex string")); }
+    if ((digits & 1) != 0) { return yar_fail(parser, str_from("hex string has an odd number of digits")); }
+    store64(lex + 8, load64(lex + 8) + 1);  # '}'
+    yar_advance(parser);
+    if (yar_at_modifier(parser) == 1) { return yar_unsupported(parser, "on a hex string"); }
+    return yara_pattern_from_hex(pat_id, str_builder_build(sb));
+}
+
+# Parse a condition (recursive descent). Each of these returns an expression, or 0
+# after an error.
 fn yar_parse_or_expr(parser) {
     var left = yar_parse_and_expr(parser);
-    while (load64(load64(parser + 8)) == YAR_TOK_OR) {
+    while (left != 0 && yar_at(parser) == YAR_TOK_OR) {
         yar_advance(parser);
         var right = yar_parse_and_expr(parser);
+        if (right == 0) { return 0; }
         left = cond_expr_or(left, right);
     }
     return left;
@@ -6158,304 +6316,336 @@ fn yar_parse_or_expr(parser) {
 
 fn yar_parse_and_expr(parser) {
     var left = yar_parse_not_expr(parser);
-    while (load64(load64(parser + 8)) == YAR_TOK_AND) {
+    while (left != 0 && yar_at(parser) == YAR_TOK_AND) {
         yar_advance(parser);
         var right = yar_parse_not_expr(parser);
+        if (right == 0) { return 0; }
         left = cond_expr_and(left, right);
     }
     return left;
 }
 
 fn yar_parse_not_expr(parser) {
-    if (load64(load64(parser + 8)) == YAR_TOK_NOT) {
-        yar_advance(parser);
-        var child = yar_parse_primary_expr(parser);
-        return cond_expr_not(child);
+    var nested = 0;
+    if (yar_at(parser) == YAR_TOK_NOT || yar_at(parser) == YAR_TOK_LPAREN) { nested = 1; }
+    if (nested == 0) { return yar_parse_primary_expr(parser); }
+
+    if (load64(parser + 48) >= YAR_MAX_DEPTH) {
+        return yar_fail(parser, str_from("condition is nested too deeply"));
     }
-    return yar_parse_primary_expr(parser);
+    store64(parser + 48, load64(parser + 48) + 1);
+    var expr = 0;
+    if (yar_at(parser) == YAR_TOK_NOT) {
+        yar_advance(parser);
+        expr = yar_parse_not_expr(parser);
+        if (expr != 0) { expr = cond_expr_not(expr); }
+    } else {
+        yar_advance(parser);
+        expr = yar_parse_or_expr(parser);
+        if (expr != 0) {
+            if (yar_expect(parser, YAR_TOK_RPAREN, "'and', 'or' or ')'") == 0) { expr = 0; }
+        }
+    }
+    store64(parser + 48, load64(parser + 48) - 1);
+    return expr;
+}
+
+# The "of them" after all / any / N. Returns `expr`, or 0 after an error.
+fn yar_parse_of_them(parser, expr) {
+    if (yar_expect(parser, YAR_TOK_OF, "'of them'") == 0) { return 0; }
+    if (yar_at(parser) == YAR_TOK_THEM) {
+        # With no strings "all of them" would be true of every file.
+        if (vec_len(load64(parser + 16)) == 0) {
+            return yar_fail(parser, str_from("'them' in a rule with no strings"));
+        }
+    }
+    if (yar_expect(parser, YAR_TOK_THEM, "'them'") == 0) { return 0; }
+    return expr;
 }
 
 fn yar_parse_primary_expr(parser) {
     var tok = load64(parser + 8);
+    var t = load64(tok);
+    store64(parser + 72, load64(parser + 72) + 1);
+    if (load64(parser + 72) > YAR_MAX_TERMS) { return yar_fail(parser, str_from("condition has too many terms")); }
 
     # Pattern reference: $a
-    if (load64(tok) == YAR_TOK_DOLLAR) {
-        var pat_id = load64(tok + 8);
+    if (t == YAR_TOK_DOLLAR) {
+        var idx = map_get(load64(parser + 24), load64(tok + 8));
+        if (idx == 0) { return yar_fail(parser, str_cat(load64(tok + 8), str_from(" is not defined"))); }
         yar_advance(parser);
-        var idx = map_get(load64(parser + 24), pat_id);
-        if (idx != 0) {
-            return cond_expr_pat(idx);
-        }
-        # Try index 0 explicitly (map_get returns 0 for both missing and index 0)
-        var npats = vec_len(load64(parser + 16));
-        if (npats > 0) {
-            var first_pat = vec_get(load64(parser + 16), 0);
-            if (str_eq(load64(first_pat), pat_id)) {
-                return cond_expr_pat(0);
-            }
-        }
-        return cond_expr_new(YARA_EXPR_FALSE);
+        return cond_expr_pat(idx - 1);
     }
 
-    # "all of them"
-    if (load64(tok) == YAR_TOK_ALL) {
+    # all / any / N "of them"
+    if (t == YAR_TOK_ALL) {
         yar_advance(parser);
-        yar_expect(parser, YAR_TOK_OF);
-        yar_expect(parser, YAR_TOK_THEM);
-        return cond_expr_all_of();
+        return yar_parse_of_them(parser, cond_expr_all_of());
     }
-
-    # "any of them"
-    if (load64(tok) == YAR_TOK_ANY) {
+    if (t == YAR_TOK_ANY) {
         yar_advance(parser);
-        yar_expect(parser, YAR_TOK_OF);
-        yar_expect(parser, YAR_TOK_THEM);
-        return cond_expr_any_of();
+        return yar_parse_of_them(parser, cond_expr_any_of());
     }
-
-    # N "of them"
-    if (load64(tok) == YAR_TOK_NUMBER) {
-        var n = load64(tok + 16);
+    if (t == YAR_TOK_NUMBER) {
         yar_advance(parser);
-        if (load64(load64(parser + 8)) == YAR_TOK_OF) {
-            yar_advance(parser);
-            yar_expect(parser, YAR_TOK_THEM);
-            return cond_expr_n_of(n);
-        }
-        # Standalone number — used in comparisons after filesize etc.
-        # This is actually part of a filesize comparison handled elsewhere
-        var e = cond_expr_new(YARA_EXPR_TRUE);
-        store64(e + 40, n);
-        return e;
+        return yar_parse_of_them(parser, cond_expr_n_of(load64(tok + 16)));
     }
 
     # "filesize" <op> <value>
-    if (load64(tok) == YAR_TOK_FILESIZE) {
+    if (t == YAR_TOK_FILESIZE) {
         yar_advance(parser);
         var op = yar_parse_cmp_op(parser);
         var val = yar_parse_size(parser);
+        if (load64(parser + 40) == 1) { return 0; }
         return cond_expr_filesize(op, val);
     }
 
     # "true" / "false"
-    if (load64(tok) == YAR_TOK_TRUE) {
+    if (t == YAR_TOK_TRUE) {
         yar_advance(parser);
         return cond_expr_new(YARA_EXPR_TRUE);
     }
-    if (load64(tok) == YAR_TOK_FALSE) {
+    if (t == YAR_TOK_FALSE) {
         yar_advance(parser);
         return cond_expr_new(YARA_EXPR_FALSE);
     }
 
-    # Parenthesized expression
-    if (load64(tok) == YAR_TOK_LPAREN) {
+    if (yar_at_word(parser, "pe") == 1) { return yar_parse_module(parser, 1); }
+    if (yar_at_word(parser, "elf") == 1) { return yar_parse_module(parser, 0); }
+    if (yar_at_word(parser, "hash") == 1) { return yar_parse_sha256(parser); }
+    if (t == YAR_TOK_IDENT) { return yar_unsupported(parser, "in a condition"); }
+    return yar_unexpected(parser, "a condition");
+}
+
+# pe.<field> (is_pe 1) or elf.<field>.
+fn yar_parse_module(parser, is_pe) {
+    yar_advance(parser);
+    if (yar_expect(parser, YAR_TOK_DOT, "'.' and a field") == 0) { return 0; }
+
+    if (is_pe == 1 && (yar_at_word(parser, "is_dll") == 1 || yar_at_word(parser, "is_64bit") == 1)) {
+        var expr = cond_expr_pe_is_64bit();
+        if (yar_at_word(parser, "is_dll") == 1) { expr = cond_expr_pe_is_dll(); }
         yar_advance(parser);
-        var expr = yar_parse_or_expr(parser);
-        yar_expect(parser, YAR_TOK_RPAREN);
+        # YARA spells these as calls; phylax has always taken them bare as well.
+        if (yar_at(parser) == YAR_TOK_LPAREN) {
+            yar_advance(parser);
+            if (yar_expect(parser, YAR_TOK_RPAREN, "')'") == 0) { return 0; }
+        }
         return expr;
     }
 
-    # Module field access: pe.field or elf.field
-    if (load64(tok) == YAR_TOK_IDENT) {
-        var ident = load64(tok + 8);
-        # Check if next token is a dot — module field access
-        if (str_eq(ident, str_from("pe")) | str_eq(ident, str_from("elf"))) {
-            yar_advance(parser);
-            if (load64(load64(parser + 8)) == YAR_TOK_DOT) {
-                yar_advance(parser);  # skip dot
-                if (load64(load64(parser + 8)) == YAR_TOK_IDENT) {
-                    var field = load64(load64(parser + 8) + 8);
-                    yar_advance(parser);  # skip field name
-
-                    # PE module fields
-                    if (str_eq(ident, str_from("pe"))) {
-                        if (str_eq(field, str_from("is_dll"))) {
-                            return cond_expr_pe_is_dll();
-                        }
-                        if (str_eq(field, str_from("is_64bit"))) {
-                            return cond_expr_pe_is_64bit();
-                        }
-                        if (str_eq(field, str_from("machine"))) {
-                            var op = yar_parse_cmp_op(parser);
-                            var val = 0;
-                            if (load64(load64(parser + 8)) == YAR_TOK_NUMBER) {
-                                val = load64(load64(parser + 8) + 16);
-                                yar_advance(parser);
-                            }
-                            return cond_expr_pe_machine(op, val);
-                        }
-                    }
-
-                    # ELF module fields
-                    if (str_eq(ident, str_from("elf"))) {
-                        if (str_eq(field, str_from("machine"))) {
-                            var op = yar_parse_cmp_op(parser);
-                            var val = 0;
-                            if (load64(load64(parser + 8)) == YAR_TOK_NUMBER) {
-                                val = load64(load64(parser + 8) + 16);
-                                yar_advance(parser);
-                            }
-                            return cond_expr_elf_machine(op, val);
-                        }
-                        if (str_eq(field, str_from("type"))) {
-                            var op = yar_parse_cmp_op(parser);
-                            var val = 0;
-                            if (load64(load64(parser + 8)) == YAR_TOK_NUMBER) {
-                                val = load64(load64(parser + 8) + 16);
-                                yar_advance(parser);
-                            }
-                            return cond_expr_elf_type(op, val);
-                        }
-                    }
-                }
-            }
-            # Unrecognized module.field — treat as true
-            return cond_expr_new(YARA_EXPR_TRUE);
-        }
+    var is_machine = yar_at_word(parser, "machine");
+    if (is_machine == 0) {
+        if (is_pe == 1) { return yar_unsupported(parser, "as a pe field"); }
+        if (yar_at_word(parser, "type") == 0) { return yar_unsupported(parser, "as an elf field"); }
     }
-
-    # Unknown — skip and return true
     yar_advance(parser);
-    return cond_expr_new(YARA_EXPR_TRUE);
+    var op = yar_parse_cmp_op(parser);
+    if (yar_at(parser) != YAR_TOK_NUMBER) { return yar_unexpected(parser, "a number"); }
+    if (load64(parser + 40) == 1) { return 0; }
+    var val = load64(load64(parser + 8) + 16);
+    yar_advance(parser);
+    if (is_pe == 1) { return cond_expr_pe_machine(op, val); }
+    if (is_machine == 1) { return cond_expr_elf_machine(op, val); }
+    return cond_expr_elf_type(op, val);
+}
+
+# hash.sha256(0, filesize) == "<64 hex digits>", or !=. The whole file is the only
+# range phylax hashes. Either case of digit is taken; YARA itself only ever matches
+# lowercase.
+fn yar_parse_sha256(parser) {
+    yar_advance(parser);
+    if (yar_expect(parser, YAR_TOK_DOT, "'.' and a function") == 0) { return 0; }
+    if (yar_at_word(parser, "sha256") == 0) { return yar_unsupported(parser, "as a hash function"); }
+    yar_advance(parser);
+    if (yar_expect(parser, YAR_TOK_LPAREN, "'('") == 0) { return 0; }
+    if (yar_at(parser) != YAR_TOK_NUMBER || load64(load64(parser + 8) + 16) != 0) {
+        return yar_fail(parser, str_from("hash.sha256 takes (0, filesize) only"));
+    }
+    yar_advance(parser);
+    if (yar_expect(parser, YAR_TOK_COMMA, "','") == 0) { return 0; }
+    if (yar_at(parser) != YAR_TOK_FILESIZE) {
+        return yar_fail(parser, str_from("hash.sha256 takes (0, filesize) only"));
+    }
+    yar_advance(parser);
+    if (yar_expect(parser, YAR_TOK_RPAREN, "')'") == 0) { return 0; }
+
+    if (yar_at(parser) != YAR_TOK_EQEQ && yar_at(parser) != YAR_TOK_NE) {
+        return yar_unexpected(parser, "'==' or '!='");
+    }
+    var op = yar_parse_cmp_op(parser);
+    if (yar_at(parser) != YAR_TOK_STRING_LIT) { return yar_unexpected(parser, "a SHA-256 in quotes"); }
+    var digest = load64(load64(parser + 8) + 8);
+    if (yar_is_sha256(digest) == 0) { return yar_fail(parser, str_from("a SHA-256 is 64 hex digits")); }
+    yar_advance(parser);
+    store64(parser + 80, 1);
+    return cond_expr_sha256(op, str_lower(digest));
+}
+
+# 1 when the Str `s` is 64 hex digits.
+fn yar_is_sha256(s) {
+    if (str_len(s) != 64) { return 0; }
+    for (var i = 0; i < 64; i = i + 1) {
+        if (hex_digit_value(load8(str_data(s) + i)) < 0) { return 0; }
+    }
+    return 1;
 }
 
 fn yar_parse_cmp_op(parser) {
-    var tok = load64(parser + 8);
-    if (load64(tok) == YAR_TOK_LT) { yar_advance(parser); return YARA_CMP_LT; }
-    if (load64(tok) == YAR_TOK_LE) { yar_advance(parser); return YARA_CMP_LE; }
-    if (load64(tok) == YAR_TOK_GT) { yar_advance(parser); return YARA_CMP_GT; }
-    if (load64(tok) == YAR_TOK_GE) { yar_advance(parser); return YARA_CMP_GE; }
-    if (load64(tok) == YAR_TOK_EQEQ) { yar_advance(parser); return YARA_CMP_EQ; }
-    if (load64(tok) == YAR_TOK_NE) { yar_advance(parser); return YARA_CMP_NE; }
-    return YARA_CMP_EQ;  # default
+    var t = yar_at(parser);
+    var op = 0 - 1;
+    if (t == YAR_TOK_LT) { op = YARA_CMP_LT; }
+    if (t == YAR_TOK_LE) { op = YARA_CMP_LE; }
+    if (t == YAR_TOK_GT) { op = YARA_CMP_GT; }
+    if (t == YAR_TOK_GE) { op = YARA_CMP_GE; }
+    if (t == YAR_TOK_EQEQ) { op = YARA_CMP_EQ; }
+    if (t == YAR_TOK_NE) { op = YARA_CMP_NE; }
+    if (op < 0) { return yar_unexpected(parser, "a comparison such as =="); }
+    yar_advance(parser);
+    return op;
 }
 
 # ================================================================
 # YARA Parser — Parse a complete .yar file
 # ================================================================
 
-# Parse .yar source text and return a vec of YaraRule
-fn yara_parse_rules(src) {
-    var parser = yar_parser_new(src);
+# Parse .yar source text. Returns a Vec of the rules without an error, and pushes a
+# Str ("line N: what is wrong") onto `errors` for everything else. A caller that was
+# asked to apply the file must not go on when there are any.
+fn yara_parse_rules_checked(src, errors) {
+    var parser = yar_parser_new(src, errors);
     var rules = vec_new();
 
-    while (load64(load64(parser + 8)) != YAR_TOK_EOF) {
-        # Skip "import" statements silently
-        if (load64(load64(parser + 8)) == YAR_TOK_IMPORT) {
+    while (yar_at(parser) != YAR_TOK_EOF) {
+        store64(parser + 40, 0);
+        if (yar_at(parser) == YAR_TOK_IMPORT) {
+            # The pe and elf fields phylax has need no import; a field of any other
+            # module is an error where it is used.
             yar_advance(parser);
-            # Skip the import target (string literal or identifier)
-            if (load64(load64(parser + 8)) == YAR_TOK_STRING_LIT |
-              load64(load64(parser + 8)) == YAR_TOK_IDENT) {
-                yar_advance(parser);
-            }
+            yar_expect(parser, YAR_TOK_STRING_LIT, "a module name in quotes");
+        } elif (yar_at(parser) == YAR_TOK_RULE) {
+            yar_advance(parser);
+            var rule = yar_parse_one_rule(parser);
+            if (rule != 0) { vec_push(rules, rule); }
+        } elif (yar_at_word(parser, "include") == 1) {
+            yar_unsupported(parser, "before a rule");
+        } elif (yar_at_word(parser, "private") == 1 || yar_at_word(parser, "global") == 1) {
+            # The rule it marks goes with it: without the word it means something else.
+            yar_unsupported(parser, "before a rule");
+            while (yar_at(parser) == YAR_TOK_IDENT) { yar_advance(parser); }
+            if (yar_at(parser) == YAR_TOK_RULE) { yar_advance(parser); }
         } else {
-            if (load64(load64(parser + 8)) == YAR_TOK_RULE) {
-                var rule = yar_parse_one_rule(parser);
-                if (rule != 0) {
-                    vec_push(rules, rule);
-                }
-            } else {
-                # Skip unknown tokens
-                yar_advance(parser);
-            }
+            yar_unexpected(parser, "'rule'");
+        }
+        # After an error, go on at the next rule.
+        while (load64(parser + 40) == 1 && yar_at(parser) != YAR_TOK_RULE && yar_at(parser) != YAR_TOK_EOF) {
+            yar_advance(parser);
         }
     }
 
     return rules;
 }
 
-# Parse a single rule: rule Name { ... }
-fn yar_parse_one_rule(parser) {
-    yar_advance(parser);  # skip "rule" keyword
+# Parse .yar source text and return a Vec of YaraRule: the rules without an error.
+# Each error is logged. Use yara_parse_rules_checked to act on them.
+fn yara_parse_rules(src) {
+    var errors = vec_new();
+    var rules = yara_parse_rules_checked(src, errors);
+    yar_log_errors(errors, str_from("rules"));
+    return rules;
+}
 
-    # Rule name
-    if (load64(load64(parser + 8)) != YAR_TOK_IDENT) { return 0; }
-    var name = load64(load64(parser + 8) + 8);
+# Log each of `errors`, prefixed with `name` (a Str), usually the file.
+fn yar_log_errors(errors, name) {
+    var n = vec_len(errors);
+    for (var i = 0; i < n; i = i + 1) {
+        var msg = str_cat(str_cat(name, str_from(": ")), vec_get(errors, i));
+        sakshi_error(str_data(msg), str_len(msg));
+    }
+    return 0;
+}
+
+# Parse one rule, `rule Name : tags { meta: … strings: … condition: … }`, with
+# "rule" already consumed. Returns it, or 0 after an error.
+fn yar_parse_one_rule(parser) {
+    if (yar_at(parser) != YAR_TOK_IDENT) { return yar_unexpected(parser, "a rule name"); }
+    var rule = yara_rule_new(load64(load64(parser + 8) + 8));
     yar_advance(parser);
 
     # Optional tags: rule Name : tag1 tag2 { ... }
-    var tags = vec_new();
-    if (load64(load64(parser + 8)) == YAR_TOK_COLON) {
+    if (yar_at(parser) == YAR_TOK_COLON) {
         yar_advance(parser);
-        while (load64(load64(parser + 8)) == YAR_TOK_IDENT) {
-            vec_push(tags, load64(load64(parser + 8) + 8));
+        if (yar_at(parser) != YAR_TOK_IDENT) { return yar_unexpected(parser, "a tag"); }
+        while (yar_at(parser) == YAR_TOK_IDENT) {
+            vec_push(load64(rule + 24), load64(load64(parser + 8) + 8));
             yar_advance(parser);
         }
     }
+    if (yar_expect(parser, YAR_TOK_LBRACE, "'{'") == 0) { return 0; }
 
-    # Opening brace
-    if (yar_expect(parser, YAR_TOK_LBRACE) == 0) { return 0; }
-
-    var rule = yara_rule_new(name);
-    store64(rule + 24, tags);
-
-    # Parse sections within the rule
-    while (load64(load64(parser + 8)) != YAR_TOK_RBRACE) {
-        if (load64(load64(parser + 8)) == YAR_TOK_EOF) { return rule; }
-
-        if (load64(load64(parser + 8)) == YAR_TOK_META) {
-            yar_advance(parser);
-            yar_parse_meta(parser, rule);
-        } else {
-            if (load64(load64(parser + 8)) == YAR_TOK_STRINGS) {
-                yar_advance(parser);
-                yar_parse_strings(parser);
-                store64(rule + 32, load64(parser + 16));
-            } else {
-                if (load64(load64(parser + 8)) == YAR_TOK_CONDITION) {
-                    yar_advance(parser);
-                    var expr = yar_parse_condition(parser);
-                    store64(rule + 40, YARA_COND_EXPRESSION);
-                    store64(rule + 48, expr);
-                } else {
-                    yar_advance(parser);  # skip unknown
-                }
-            }
-        }
+    store64(parser + 16, vec_new());
+    store64(parser + 24, map_new_str());
+    store64(parser + 48, 0);
+    store64(parser + 72, 0);
+    store64(parser + 80, 0);
+    if (yar_at(parser) == YAR_TOK_META) {
+        yar_advance(parser);
+        if (yar_parse_meta(parser, rule) == 0) { return 0; }
     }
+    if (yar_at(parser) == YAR_TOK_STRINGS) {
+        yar_advance(parser);
+        if (yar_parse_strings(parser) == 0) { return 0; }
+        store64(rule + 32, load64(parser + 16));
+    }
+    if (yar_expect(parser, YAR_TOK_CONDITION, "'condition:'") == 0) { return 0; }
+    if (yar_expect(parser, YAR_TOK_COLON, "':' after 'condition'") == 0) { return 0; }
+    var expr = yar_parse_or_expr(parser);
+    if (expr == 0) { return 0; }
+    store64(rule + 40, YARA_COND_EXPRESSION);
+    store64(rule + 48, expr);
+    store64(rule + 72, load64(parser + 80));
 
-    yar_advance(parser);  # skip closing '}'
+    if (yar_expect(parser, YAR_TOK_RBRACE, "'and', 'or' or '}'") == 0) { return 0; }
     return rule;
 }
 
-# Parse meta section
+# Parse the meta section into `rule`. Returns 1, or 0 after an error.
 fn yar_parse_meta(parser, rule) {
-    yar_expect(parser, YAR_TOK_COLON);
-    while (load64(load64(parser + 8)) == YAR_TOK_IDENT) {
+    if (yar_expect(parser, YAR_TOK_COLON, "':' after 'meta'") == 0) { return 0; }
+    while (yar_at(parser) == YAR_TOK_IDENT) {
         var key = load64(load64(parser + 8) + 8);
         yar_advance(parser);
-        yar_expect(parser, YAR_TOK_EQ);
+        if (yar_expect(parser, YAR_TOK_EQ, "'='") == 0) { return 0; }
 
-        if (load64(load64(parser + 8)) == YAR_TOK_STRING_LIT) {
+        var t = yar_at(parser);
+        if (t == YAR_TOK_STRING_LIT) {
             var val = load64(load64(parser + 8) + 8);
+            if (str_eq(key, str_from("description"))) { store64(rule + 8, val); }
+            if (str_eq(key, str_from("severity"))) { store64(rule + 16, parse_severity_str(val)); }
+        } elif (t == YAR_TOK_MINUS) {
             yar_advance(parser);
-            if (str_eq(key, str_from("description"))) {
-                store64(rule + 8, val);
-            }
-            if (str_eq(key, str_from("severity"))) {
-                store64(rule + 16, parse_severity_str(val));
-            }
-        } else {
-            if (load64(load64(parser + 8)) == YAR_TOK_NUMBER) {
-                yar_advance(parser);
-            } else {
-                if (load64(load64(parser + 8)) == YAR_TOK_TRUE |
-                  load64(load64(parser + 8)) == YAR_TOK_FALSE) {
-                    yar_advance(parser);
-                } else {
-                    yar_advance(parser);
-                }
-            }
+            if (yar_at(parser) != YAR_TOK_NUMBER) { return yar_unexpected(parser, "a number"); }
+        } elif (t != YAR_TOK_NUMBER && t != YAR_TOK_TRUE && t != YAR_TOK_FALSE) {
+            return yar_unexpected(parser, "a string, a number, true or false");
         }
+        yar_advance(parser);
     }
+    return 1;
 }
 
 # ================================================================
 # YARA Engine — Load .yar file into engine
 # ================================================================
 
+# Load .yar source text into `engine`. Returns the number of rules, or -1 with each
+# error logged and nothing loaded.
 fn yara_engine_load_rules_yar(engine, yar_src) {
-    var rules = yara_parse_rules(yar_src);
+    var errors = vec_new();
+    var rules = yara_parse_rules_checked(yar_src, errors);
+    if (vec_len(errors) > 0) {
+        yar_log_errors(errors, str_from("rules"));
+        return 0 - 1;
+    }
     var n = vec_len(rules);
     for (var i = 0; i < n; i = i + 1) {
         yara_engine_add_rule(engine, vec_get(rules, i));

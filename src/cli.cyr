@@ -64,8 +64,9 @@ var G_LOADED_RULES = 0;
 
 # Add the .yar rules in `rules_path` (a cstr, or 0) to `engine` once per
 # process. Returns the number of rules added this call (0 when already loaded), or
-# -1 when the file cannot be read: the caller must not go on without the rules it
-# was asked to use.
+# negative with none of them loaded: -1 when the file cannot be read, -2 when it has
+# errors (each one logged). The caller must not go on without the rules it was asked
+# to use.
 #
 # ⚠ Until 1.3.3 run_scan read and added the file on EVERY call, and the engine
 # is a process-wide singleton, so in a directory scan file k carried k copies
@@ -88,7 +89,12 @@ fn load_custom_rules_once(engine, rules_path) {
         if (phylax_file_is_empty(rules_path) == 0) { return 0 - 1; }
         rules_data = str_from("");
     }
-    var custom_rules = yara_parse_rules(rules_data);
+    var errors = vec_new();
+    var custom_rules = yara_parse_rules_checked(rules_data, errors);
+    if (vec_len(errors) > 0) {
+        yar_log_errors(errors, str_from(rules_path));
+        return 0 - 2;
+    }
     var ncr = vec_len(custom_rules);
     for (var j = 0; j < ncr; j = j + 1) {
         yara_engine_add_rule(engine, vec_get(custom_rules, j));
@@ -102,7 +108,7 @@ fn load_custom_rules_once(engine, rules_path) {
 }
 
 # Build the rule engine and load `rules_path` (a cstr, or 0) into it before any
-# scanning starts. Returns 1, or 0 after saying that the file cannot be read.
+# scanning starts. Returns 1, or 0 after saying why the file cannot be used.
 #
 # ⚠ Every command that scans calls this first. Until 1.3.5 the first scan to need
 # the engine built it, so in a scan of four or more files the worker threads raced:
@@ -110,11 +116,12 @@ fn load_custom_rules_once(engine, rules_path) {
 # Files a --rules rule matches were reported `[ok]` in 297 of 300 runs. An
 # unreadable rules file was ignored without a word.
 fn rules_ready(rules_path) {
-    if (load_custom_rules_once(get_yara_engine(), rules_path) < 0) {
-        str_println(str_cat(str_from("Error: cannot read rules file: "), str_from(rules_path)));
-        return 0;
-    }
-    return 1;
+    var n = load_custom_rules_once(get_yara_engine(), rules_path);
+    if (n >= 0) { return 1; }
+    var msg = str_from("Error: cannot read rules file: ");
+    if (n == 0 - 2) { msg = str_from("Error: rules file has errors: "); }
+    str_println(str_cat(msg, str_from(rules_path)));
+    return 0;
 }
 
 # Read the file `cpath` names for `result`'s scan. Returns its contents as a Str,
@@ -180,7 +187,7 @@ fn run_scan(path, rules_path) {
     # caller. Without the rules it was asked to apply, a scan cannot say "clean".
     var engine = get_yara_engine();
     if (load_custom_rules_once(engine, rules_path) < 0) {
-        scan_result_not_scanned(result, SCAN_STATUS_UNREADABLE, "rules file cannot be read");
+        scan_result_not_scanned(result, SCAN_STATUS_UNREADABLE, "rules file cannot be used");
         return result;
     }
 
@@ -204,16 +211,7 @@ fn run_scan(path, rules_path) {
     }
 
     # Step 2: YARA engine scan (reuse global engine)
-    var yara_findings = yara_engine_scan(engine, data_ptr, data_len);
-    var nyf = vec_len(yara_findings);
-    for (var i = 0; i < nyf; i = i + 1) {
-        var yf = vec_get(yara_findings, i);
-        # Convert YaraFinding to ThreatFinding
-        var tf = finding_new(target, CATEGORY_CUSTOM_RULE, load64(yf + 16),
-          load64(yf), load64(yf + 8));
-        store64(tf + 48, clock_epoch_secs());
-        vec_push(load64(result + 8), tf);
-    }
+    yara_scan_into(load64(result + 8), target, engine, data_ptr, data_len);
 
     # Step 3: Severity escalation from analysis context
     var analysis = analyze(data_ptr, data_len);
@@ -756,10 +754,18 @@ fn cmd_rules_validate(files) {
             str_println(str_cat(str_from("[FAIL] Cannot read: "), str_from(file)));
             errors = errors + 1;
         } else {
-            var rules = yara_parse_rules(data);
-            var nr = vec_len(rules);
+            var problems = vec_new();
+            var nr = vec_len(yara_parse_rules_checked(data, problems));
+            var np = vec_len(problems);
 
-            if (nr == 0) {
+            if (np > 0) {
+                var head = str_cat(str_cat(str_from("[FAIL] "), str_from(file)), str_from(": "));
+                str_println(str_cat(str_cat(head, str_from_int(np)), str_from(" error(s)")));
+                for (var j = 0; j < np; j = j + 1) {
+                    str_println(str_cat(str_from("    "), vec_get(problems, j)));
+                }
+                errors = errors + 1;
+            } elif (nr == 0) {
                 str_println(str_cat(str_from("[WARN] No rules parsed from: "), str_from(file)));
             } else {
                 var msg = str_cat(str_from("[OK] "), str_from(file));
@@ -838,8 +844,11 @@ fn cmd_rules_fetch(url, output_path) {
     var nrules = yara_engine_load_rules_yar(engine, content);
     if (nrules > 0) {
         str_println(str_cat(str_from("OK: "), str_cat(str_from_int(nrules), str_from(" rule(s) loaded"))));
+    } elif (nrules == 0) {
+        str_println(str_from("Warning: the file has no rules"));
     } else {
-        str_println(str_from("Warning: could not parse rules — file saved but may need manual review"));
+        str_println(str_from("Error: the file was saved, but phylax cannot use it; see `phylax rules validate`"));
+        return 1;
     }
 
     return 0;
@@ -849,6 +858,56 @@ fn cmd_rules_fetch(url, output_path) {
 # CLI — Subcommand: intel import (STIX/TAXII threat intel)
 # ================================================================
 
+# The SHA-256 digests in `text` (a Str): every run of exactly 64 hex digits that
+# starts after a quote, a space or a colon. Lowercase, each one once. A longer run is
+# some other digest; until 1.3.5 the first half of a SHA-512 was taken for a SHA-256.
+fn intel_find_sha256(text) {
+    var found = vec_new();
+    var seen = map_new_str();
+    var data = str_data(text);
+    var len = str_len(text);
+    var i = 0;
+    while (i < len) {
+        var run = 0;
+        while (i + run < len && hex_digit_value(load8(data + i + run)) >= 0) { run = run + 1; }
+        if (run == 64) {
+            var before = 32;
+            if (i > 0) { before = load8(data + i - 1); }
+            if (before == 39 || before == 34 || before == 32 || before == 58) {
+                var digest = str_lower(str_from_buf(data + i, 64));
+                if (map_get(seen, digest) == 0) {
+                    map_set(seen, digest, 1);
+                    vec_push(found, digest);
+                }
+            }
+        }
+        i = i + run + 1;
+    }
+    return found;
+}
+
+# The .yar source of one rule per digest in `digests`, matching the file that has it.
+fn intel_rules_text(digests, source) {
+    # str_builder, not repeated str_cat: copying the whole text for every piece took
+    # 5 GB for 2,000 indicators.
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "// Auto-generated from STIX threat intel\n// Source: ");
+    str_builder_add_cstr(sb, source);
+    str_builder_add_cstr(sb, "\n\nimport \"hash\"\n\n");
+    var n = vec_len(digests);
+    for (var i = 0; i < n; i = i + 1) {
+        str_builder_add_cstr(sb, "rule stix_sha256_");
+        str_builder_add_int(sb, i);
+        str_builder_add_cstr(sb, " {\n    meta:\n        description = \"STIX indicator SHA-256 ");
+        str_builder_add(sb, vec_get(digests, i));
+        str_builder_add_cstr(sb, "\"\n        severity = \"high\"\n    condition:\n");
+        str_builder_add_cstr(sb, "        hash.sha256(0, filesize) == \"");
+        str_builder_add(sb, vec_get(digests, i));
+        str_builder_add_cstr(sb, "\"\n}\n\n");
+    }
+    return str_builder_build(sb);
+}
+
 fn cmd_intel_import(stix_path) {
     var data = phylax_read_file(stix_path);
     if (data == 0) {
@@ -856,80 +915,17 @@ fn cmd_intel_import(stix_path) {
         return 1;
     }
 
-    var text = data;  # already a Str
-    var hashes = vec_new();
-
-    # Scan for SHA-256 hashes (64-char hex strings)
-    var tdata = str_data(text);
-    var tlen = str_len(text);
-    var i = 0;
-    while (i + 64 <= tlen) {
-        # Check if we're at a 64-char hex string
-        var all_hex = 1;
-        for (var j = 0; j < 64; j = j + 1) {
-            var c = load8(tdata + i + j);
-            var is_hex = 0;
-            if (c >= 48 && c <= 57) { is_hex = 1; }
-            if (c >= 97 && c <= 102) { is_hex = 1; }
-            if (c >= 65 && c <= 70) { is_hex = 1; }
-            if (is_hex == 0) { all_hex = 0; j = 64; }
-        }
-        if (all_hex == 1) {
-            # Check boundaries (should be preceded by non-hex char)
-            var before_ok = (i == 0);
-            if (i > 0) {
-                var bc = load8(tdata + i - 1);
-                if (bc == 39 || bc == 34 || bc == 32 || bc == 58) { before_ok = 1; }
-            }
-            if (before_ok) {
-                var hash = str_from_buf(tdata + i, 64);
-                vec_push(hashes, hash);
-                i = i + 64;
-            } else {
-                i = i + 1;
-            }
-        } else {
-            i = i + 1;
-        }
-    }
-
+    var hashes = intel_find_sha256(data);
     if (vec_len(hashes) == 0) {
         str_println(str_from("No SHA-256 indicators found in STIX file."));
         return 0;
     }
 
-    # Generate YARA rules
-    var output = str_from("# Auto-generated from STIX threat intel\n");
-    output = str_cat(output, str_from("# Source: "));
-    output = str_cat(output, str_from(stix_path));
-    output = str_cat(output, str_from("\n\n"));
-
-    for (var idx = 0; idx < vec_len(hashes); idx = idx + 1) {
-        var hash = vec_get(hashes, idx);
-        var rule_name = str_cat(str_from("stix_sha256_"), str_from_int(idx));
-        output = str_cat(output, str_from("rule "));
-        output = str_cat(output, rule_name);
-        output = str_cat(output, str_from(" {\n"));
-        output = str_cat(output, str_from("    meta:\n"));
-        output = str_cat(output, str_from("        description = \"STIX indicator SHA-256\"\n"));
-        output = str_cat(output, str_from("        severity = \"high\"\n"));
-        output = str_cat(output, str_from("        sha256 = \""));
-        output = str_cat(output, hash);
-        output = str_cat(output, str_from("\"\n"));
-        output = str_cat(output, str_from("    condition:\n"));
-        output = str_cat(output, str_from("        true\n"));
-        output = str_cat(output, str_from("}\n\n"));
-    }
-
-    # Write to file
-    var out_path = "phylax-intel.yar";
-    var fd = file_open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
-    if (fd < 0) {
+    var output = intel_rules_text(hashes, stix_path);
+    if (file_write_all("phylax-intel.yar", str_data(output), str_len(output)) < 0) {
         str_println(str_from("Error: cannot write phylax-intel.yar"));
         return 1;
     }
-    sys_write(fd, str_data(output), str_len(output));
-    sys_close(fd);
 
     str_println(str_cat(str_from("Extracted "), str_cat(str_from_int(vec_len(hashes)),
           str_cat(str_from(" SHA-256 indicators -> phylax-intel.yar ("),

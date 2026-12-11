@@ -12,7 +12,7 @@
 
 | Capability | Details |
 |------------|---------|
-| **YARA rules** | Literal, hex, regex patterns; TOML rule format; native .yar parser; All/Any/AtLeast conditions; file size + offset constraints; 7 built-in detection rules |
+| **YARA rules** | Literal and hex patterns; TOML rule format; native .yar parser (a subset of YARA, errors reported by line); All/Any/AtLeast conditions; file size + offset constraints; 7 built-in detection rules |
 | **Entropy analysis** | Shannon entropy, chi-squared randomness test, block profiling, suspicious threshold (>7.5 bits/byte) |
 | **Magic bytes** | ELF, PE, Mach-O, PDF, ZIP, GZIP, PNG, JPEG, Script detection |
 | **Binary parsing** | PE headers (sections, imports, exports, Rich header, TLS callbacks, imphash); ELF headers (sections, symbols, DT_NEEDED, security features) |
@@ -112,7 +112,7 @@ value = "7f454c46"
 
 Pattern types: `hex`, and `string` for a literal (in TOML rules every type other than `hex` is a literal — `regex` is not a regex there yet). Conditions: `all`, `any`, `at_least_N`. Constraints: `min_file_size`, `max_file_size`, `at_offset`.
 
-Native `.yar` syntax is also supported via `phylax rules validate`.
+Native `.yar` files go to `--rules` and are checked by `phylax rules validate`; the supported syntax is in the [CLI reference](docs/guides/cli-reference.md#phylax-rules-validate).
 
 ## Building
 
@@ -120,7 +120,7 @@ Phylax is written in [Cyrius](https://github.com/MacCracken/cyrius) and compiles
 
 ```bash
 CYRIUS_DCE=1 cyrius build src/main.cyr build/phylax   # ~0.92 MB static binary (1.3.2)
-for t in tests/*.tcyr; do cyrius test "$t"; done      # 607 assertions across 19 files
+for t in tests/*.tcyr; do cyrius test "$t"; done      # 772 assertions across 19 files
 for t in tests/*.tcyr; do cyrius test --aarch64 "$t"; done   # the same suite on aarch64 (qemu)
 cyrius bench tests/phylax.bcyr                        # benchmark groups
 ```

@@ -34,21 +34,15 @@ fn zip_scan_entries(data, data_len, rules_path, max_depth) {
             # Stored (uncompressed) — scan the embedded file
             if (uncomp_size <= ARCHIVE_MAX_EXPAND) {
                 var entry_data = data + data_offset;
-                var entry_findings = analyze_findings(entry_data, uncomp_size,
-                  scan_target_new(SCAN_TARGET_FILE, str_from("embedded")));
-                # Also run YARA on embedded content (reuse global engine)
-                var engine = get_yara_engine();
-                var yf = yara_engine_scan(engine, entry_data, uncomp_size);
+                var target = scan_target_new(SCAN_TARGET_FILE, str_from("embedded"));
+                var entry_findings = analyze_findings(entry_data, uncomp_size, target);
                 # Merge analysis findings
                 var nef = vec_len(entry_findings);
                 for (var i = 0; i < nef; i = i + 1) {
                     vec_push(findings, vec_get(entry_findings, i));
                 }
-                # Merge YARA findings
-                var nyf = vec_len(yf);
-                for (var i = 0; i < nyf; i = i + 1) {
-                    vec_push(findings, vec_get(yf, i));
-                }
+                # Also run YARA on embedded content (reuse global engine)
+                yara_scan_into(findings, target, get_yara_engine(), entry_data, uncomp_size);
                 # Recursive: check if embedded file is also an archive
                 var etype = detect_file_type(entry_data, uncomp_size);
                 if (etype == FILETYPE_ZIP) {
@@ -144,12 +138,8 @@ fn tar_scan_entries(data, data_len, rules_path, max_depth) {
                 var entry_data = data + file_start;
 
                 # Run analysis on embedded file
-                var entry_findings = analyze_findings(entry_data, size,
-                  scan_target_new(SCAN_TARGET_FILE, str_from("tar-embedded")));
-
-                # Run YARA on embedded content (reuse global engine)
-                var engine = get_yara_engine();
-                var yf = yara_engine_scan(engine, entry_data, size);
+                var target = scan_target_new(SCAN_TARGET_FILE, str_from("tar-embedded"));
+                var entry_findings = analyze_findings(entry_data, size, target);
 
                 # Merge analysis findings
                 var nef = vec_len(entry_findings);
@@ -157,11 +147,8 @@ fn tar_scan_entries(data, data_len, rules_path, max_depth) {
                     vec_push(findings, vec_get(entry_findings, i));
                 }
 
-                # Merge YARA findings
-                var nyf = vec_len(yf);
-                for (var i = 0; i < nyf; i = i + 1) {
-                    vec_push(findings, vec_get(yf, i));
-                }
+                # Run YARA on embedded content (reuse global engine)
+                yara_scan_into(findings, target, get_yara_engine(), entry_data, size);
 
                 # Recursive: check if embedded file is also an archive
                 var etype = detect_file_type(entry_data, size);

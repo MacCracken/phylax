@@ -156,6 +156,154 @@ fn test_yara_native_rules() {
     return 0;
 }
 
+# ----------------------------------------------------------------
+# Every construct is applied as written or reported. Until 1.3.5 the parser skipped
+# what it did not know and took it as TRUE inside a condition, so `uint16(0) ==
+# 0x5A4D` matched every file, a regex or a hex wildcard matched none, and
+# `phylax rules validate` called all of them valid.
+# ----------------------------------------------------------------
+
+# `src` (a cstr) has exactly one error, `want`, and gives no rule.
+fn yar_rejects(src, want) {
+    var errors = vec_new();
+    var rules = yara_parse_rules_checked(str_from(src), errors);
+    assert_eq(vec_len(rules), 0, "no rule comes out of it");
+    assert_eq(vec_len(errors), 1, "one error is reported");
+    if (vec_len(errors) == 0) { return 0; }
+    var ok = str_eq(vec_get(errors, 0), str_from(want));
+    if (ok == 0) { str_println(vec_get(errors, 0)); }
+    assert(ok, want);
+    return 0;
+}
+
+fn test_yar_syntax_errors() {
+    test_group("yar_syntax_errors");
+    yar_rejects("rule R { strings: $a = condition: $a }", "line 1: expected a \"text\" or { hex } string, found 'condition'");
+    yar_rejects("rule R { strings: $a = \"x\" condition: $a", "line 1: expected 'and', 'or' or '}', found the end of the file");
+    yar_rejects("rule R { strings: $a = \"x\" }", "line 1: expected 'condition:', found '}'");
+    yar_rejects("rule R { strings: $a = \"x\" condition: not $b }", "line 1: $b is not defined");
+    yar_rejects("rule R { strings: $a = \"x\" $a = \"y\" condition: $a }", "line 1: $a is defined twice");
+    yar_rejects("rule R {\n strings:\n  $a = \"x\n condition: $a }", "line 3: string is never closed");
+    yar_rejects("rule R { strings: $a = \"\" condition: $a }", "line 1: empty string");
+    yar_rejects("rule R { strings: $a = \"\\q\" condition: $a }", "line 1: unknown escape in a string");
+    yar_rejects("\n/* rule R { condition: true }", "line 2: comment is never closed");
+    yar_rejects("rule R { strings: $a = { 4D 5 } condition: $a }", "line 1: hex string has an odd number of digits");
+    yar_rejects("rule R { strings: $a = { 4D 5A", "line 1: hex string is never closed");
+    yar_rejects("rule R { condition: any of them }", "line 1: 'them' in a rule with no strings");
+    yar_rejects("rule R { condition: filesize > }", "line 1: expected a number, found '}'");
+    yar_rejects("rule R { condition: filesize > 99999999999999999999 }", "line 1: number is too large");
+    yar_rejects("rule R { condition: (true }", "line 1: expected 'and', 'or' or ')', found '}'");
+    yar_rejects("hello", "line 1: expected 'rule', found 'hello'");
+}
+
+# Valid YARA that phylax does not have: reported too, never half-applied.
+fn test_yar_unsupported() {
+    test_group("yar_unsupported");
+    yar_rejects("rule R { strings: $a = /x[0-9]+/ condition: $a }", "line 1: regular expressions (/.../) are not supported");
+    yar_rejects("rule R { strings: $a = { 4D ?? } condition: $a }", "line 1: wildcards (??) are not supported in a hex string");
+    yar_rejects("rule R { strings: $a = { 4D [2] 5A } condition: $a }", "line 1: jumps ([n-m]) are not supported in a hex string");
+    yar_rejects("rule R { strings: $a = \"x\" wide condition: $a }", "line 1: 'wide' is not supported as a string modifier");
+    yar_rejects("rule R { condition: uint16(0) == 0x5A4D }", "line 1: 'uint16' is not supported in a condition");
+    yar_rejects("rule R { strings: $a = \"x\" condition: $a at 0 }", "line 1: expected 'and', 'or' or '}', found 'at'");
+    yar_rejects("rule R { strings: $a = \"x\" condition: #a > 2 }", "line 1: unexpected '#'");
+    yar_rejects("rule R { condition: pe.entry_point == 1 }", "line 1: 'entry_point' is not supported as a pe field");
+    yar_rejects("include \"other.yar\"", "line 1: 'include' is not supported before a rule");
+    yar_rejects("private rule R { condition: true }", "line 1: 'private' is not supported before a rule");
+}
+
+# One bad rule does not hide the others' errors, and nothing from the file is loaded.
+fn test_yar_errors_per_rule() {
+    test_group("yar_errors_per_rule");
+    var src = str_from("rule A { condition: true }\n\nrule B { condition: $x }\nrule C { condition: true }\nrule D { oops }\n");
+    var errors = vec_new();
+    var rules = yara_parse_rules_checked(src, errors);
+    assert_eq(vec_len(rules), 2, "the two sound rules parse");
+    assert_eq(vec_len(errors), 2, "and both bad ones are reported");
+    assert(str_eq(vec_get(errors, 0), str_from("line 3: $x is not defined")), "the first with its line");
+    assert(str_eq(vec_get(errors, 1), str_from("line 5: expected 'condition:', found 'oops'")), "the second with its line");
+
+    var eng = yara_engine_new();
+    assert_eq(yara_engine_load_rules_yar(eng, src), 0 - 1, "loading the file fails");
+    assert_eq(yara_engine_rule_count(eng), 0, "and loads none of it");
+    assert_eq(yara_engine_load_rules_yar(eng, str_from("rule A { condition: true }")), 1, "a sound file loads");
+}
+
+# `data` (a cstr) matches the one rule in `src`.
+fn yar_matches(src, data) {
+    var errors = vec_new();
+    var rules = yara_parse_rules_checked(str_from(src), errors);
+    assert_eq(vec_len(errors), 0, "no errors");
+    if (vec_len(rules) != 1) { return 0 - 1; }
+    return yara_rule_matches(vec_get(rules, 0), data, strlen(data), 0, 0);
+}
+
+fn test_yar_applied_as_written() {
+    test_group("yar_applied");
+    var path = "rule R { strings: $a = \"C:\\\\temp\" condition: $a }";
+    assert_eq(yar_matches(path, "in C:\\temp now"), 1, "an escaped backslash is one backslash");
+    assert_eq(yar_matches(path, "in C:\\\\temp now"), 0, "not two");
+    assert_eq(yar_matches("rule R { strings: $a = \"\\x4d\\x5A\\t\\\"\" condition: $a }", "..MZ\t\".."), 1, "hex, tab and quote escapes");
+    assert_eq(yar_matches("rule R { strings: $a = { 4D 5a /* } */ 41 } condition: $a }", "xMZAx"), 1, "a comment in a hex string is skipped");
+    assert_eq(yar_matches("rule R { strings: $a = \"AbC\" nocase condition: $a }", "xaBcx"), 1, "nocase");
+    assert_eq(yar_matches("rule R { strings: $ = \"one\" $ = \"two\" condition: 2 of them }", "one two"), 1, "anonymous strings count");
+    assert_eq(yar_matches("rule R { strings: $a = \"one\" $b = \"two\" condition: not not $b }", "two"), 1, "not not");
+    assert_eq(yar_matches("rule R { condition: filesize < 0x1KB }", "abc"), 1, "a size with a suffix");
+    assert_eq(yar_matches("rule R { meta: a = -1 b = true condition: filesize == 3 }", "abc"), 1, "meta numbers and booleans");
+}
+
+fn yar_repeat(unit, n, tail) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "rule R { condition: ");
+    for (var i = 0; i < n; i = i + 1) { str_builder_add_cstr(sb, unit); }
+    str_builder_add_cstr(sb, tail);
+    var errors = vec_new();
+    yara_parse_rules_checked(str_builder_build(sb), errors);
+    return vec_len(errors);
+}
+
+# A condition is evaluated recursively for every file, so its size is bounded.
+fn test_yar_limits() {
+    test_group("yar_limits");
+    assert_eq(yar_repeat("not ", YAR_MAX_DEPTH, "true }"), 0, "nesting up to the limit parses");
+    assert_eq(yar_repeat("not ", YAR_MAX_DEPTH + 1, "true }"), 1, "and is refused past it");
+    assert_eq(yar_repeat("false or ", YAR_MAX_TERMS - 1, "true }"), 0, "so do terms up to theirs");
+    assert_eq(yar_repeat("false or ", YAR_MAX_TERMS, "true }"), 1, "and are refused past it");
+}
+
+# hash.sha256(0, filesize) compares the whole file's digest. `phylax intel import`
+# is built on it: until 1.3.5 its rules had the condition `true`.
+fn test_yar_sha256() {
+    test_group("yar_sha256");
+    # SHA-256 of "abc" (FIPS 180-4).
+    var abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    var head = str_from("rule R { condition: hash.sha256(0, filesize) == \"");
+    var rule = str_to_cstr(str_cat(str_cat(head, str_from(abc)), str_from("\" }")));
+    assert_eq(yar_matches(rule, "abc"), 1, "the file with that digest matches");
+    assert_eq(yar_matches(rule, "abd"), 0, "one byte off does not");
+    var upper = "rule R { condition: hash.sha256(0, filesize) == \"BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD\" }";
+    assert_eq(yar_matches(upper, "abc"), 1, "uppercase digits are the same digest");
+    var head2 = str_from("import \"hash\" rule R { condition: filesize < 10 and hash.sha256(0, filesize) != \"");
+    var other = str_to_cstr(str_cat(str_cat(head2, str_from(abc)), str_from("\" }")));
+    assert_eq(yar_matches(other, "abc"), 0, "!= is false for it");
+    assert_eq(yar_matches(other, "abd"), 1, "and true for another file");
+
+    # Through the engine, which hashes the data once for every rule.
+    var eng = yara_engine_new();
+    assert_eq(yara_engine_load_rules_yar(eng, str_from(rule)), 1, "the rule loads");
+    yara_engine_load_rules_yar(eng, str_from("rule Plain { strings: $a = \"b\" condition: $a }"));
+    var hit = yara_engine_scan(eng, "abc", 3);
+    assert_eq(vec_len(hit), 2, "both rules match abc");
+    var miss = yara_engine_scan(eng, "xbx", 3);
+    assert_eq(yar_finding_named(miss, "R"), 0, "only the string rule matches xbx");
+    assert_eq(yar_finding_named(miss, "Plain"), 1, "and it still does");
+
+    yar_rejects("rule R { condition: hash.md5(0, filesize) == \"x\" }", "line 1: 'md5' is not supported as a hash function");
+    yar_rejects("rule R { condition: hash.sha256(1, filesize) == \"x\" }", "line 1: hash.sha256 takes (0, filesize) only");
+    yar_rejects("rule R { condition: hash.sha256(0, 100) == \"x\" }", "line 1: hash.sha256 takes (0, filesize) only");
+    yar_rejects("rule R { condition: hash.sha256(0, filesize) == \"abc\" }", "line 1: a SHA-256 is 64 hex digits");
+    yar_rejects("rule R { condition: hash.sha256(0, filesize) }", "line 1: expected '==' or '!=', found '}'");
+}
+
 # 1 if any finding in `findings` is for rule `name`.
 fn yar_finding_named(findings, name) {
     var n = vec_len(findings);
@@ -172,6 +320,12 @@ fn main() {
     test_yara_engine();
     test_yara_toml_rules();
     test_yara_native_rules();
+    test_yar_syntax_errors();
+    test_yar_unsupported();
+    test_yar_errors_per_rule();
+    test_yar_applied_as_written();
+    test_yar_limits();
+    test_yar_sha256();
 
     return assert_summary();
 }

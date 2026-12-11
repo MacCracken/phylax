@@ -58,9 +58,20 @@ fn test_rules_validate() {
     assert_eq(cmd_rules_validate(missing), 1, "unreadable file returns 1");
 
     # A readable file with no rules in it warns but is not an error.
+    var comments = "/tmp/phylax-test-cli/comments.yar";
+    write_fixture(comments, str_from("// nothing here yet\n"));
     var norules = vec_new();
-    vec_push(norules, TMP_PLAIN);
+    vec_push(norules, comments);
     assert_eq(cmd_rules_validate(norules), 0, "file with no rules returns 0");
+
+    # Until 1.3.5 neither of these was an error: the parser skipped what it did not know.
+    var notrules = vec_new();
+    vec_push(notrules, TMP_PLAIN);
+    assert_eq(cmd_rules_validate(notrules), 1, "a file that is not rules returns 1");
+    var broken = "/tmp/phylax-test-cli/broken.yar";
+    write_fixture(broken, str_from("rule Bad { strings: $a = condition: $a }\n"));
+    vec_push(files, broken);
+    assert_eq(cmd_rules_validate(files), 1, "a rule with a syntax error returns 1");
 
     # Mixed batch: the error count survives a later success.
     var mixed = vec_new();
@@ -462,6 +473,14 @@ fn test_rules_must_load() {
     assert_eq(load_custom_rules_once(get_yara_engine(), late), 1, "the file loads once it exists");
     assert_eq(load_custom_rules_once(get_yara_engine(), late), 0, "and only once");
 
+    # One with an error in it is refused whole: its sound rules do not load either.
+    var half = "/tmp/phylax-test-cli/half.yar";
+    write_fixture(half, str_from("rule Sound { condition: true }\nrule Bad { condition: $x }\n"));
+    var count = yara_engine_rule_count(get_yara_engine());
+    assert_eq(rules_ready(half), 0, "a rules file with an error is refused");
+    assert_eq(yara_engine_rule_count(get_yara_engine()), count, "and none of it is loaded");
+    assert_eq(cmd_scan(one_path(TMP_PLAIN), half, 0, 0, 0), 2, "scan exits 2 with it");
+
     var none = "/tmp/phylax-test-cli/none.yar";
     file_close(file_open(none, O_WRONLY | O_CREAT | O_TRUNC, 0o600));
     assert_eq(rules_ready(none), 1, "an empty rules file is readable, and has no rules");
@@ -492,6 +511,45 @@ fn test_rules_before_threads() {
     return 0;
 }
 
+# ----------------------------------------------------------------
+# phylax intel import: each rule matches the file that has the digest, and no other.
+# Until 1.3.5 every rule's condition was `true`, so each one matched every file.
+# ----------------------------------------------------------------
+
+fn intel_digests(text) {
+    return vec_len(intel_find_sha256(str_from(text)));
+}
+
+fn test_intel_import() {
+    test_group("intel_import");
+    var abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert_eq(intel_digests(abc), 1, "a digest on its own");
+    assert_eq(intel_digests("[file:hashes.'SHA-256' = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad']"), 1,
+      "in a STIX pattern");
+    var twice = str_cat(str_cat(str_from(abc), str_from(" BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD ")), str_from(abc));
+    assert_eq(vec_len(intel_find_sha256(twice)), 1, "listed again, in either case: one rule");
+    assert_eq(vec_len(intel_find_sha256(str_cat(str_from(abc), str_from(abc)))), 0, "half of a SHA-512 is not a SHA-256");
+    assert_eq(intel_digests("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015a"), 0, "nor are 63 digits");
+    assert_eq(intel_digests(""), 0, "nothing in an empty file");
+
+    var bytes = phylax_read_file(TMP_EXE);
+    var digests = vec_new();
+    vec_push(digests, str_from(abc));
+    vec_push(digests, file_sha256(str_data(bytes), str_len(bytes)));
+    var errors = vec_new();
+    var rules = yara_parse_rules_checked(intel_rules_text(digests, "feed.json"), errors);
+    assert_eq(vec_len(errors), 0, "the generated file parses");
+    assert_eq(vec_len(rules), 2, "one rule per digest");
+    var eng = yara_engine_new();
+    yara_engine_add_rule(eng, vec_get(rules, 0));
+    yara_engine_add_rule(eng, vec_get(rules, 1));
+    var hit = yara_engine_scan(eng, str_data(bytes), str_len(bytes));
+    assert_eq(vec_len(hit), 1, "the listed file matches one rule");
+    if (vec_len(hit) == 1) { assert(str_eq(load64(vec_get(hit, 0)), str_from("stix_sha256_1")), "its own"); }
+    assert_eq(vec_len(yara_engine_scan(eng, "hello", 5)), 0, "another file matches none");
+    return 0;
+}
+
 fn main() {
     phylax_init();
     setup_fixtures();
@@ -513,6 +571,7 @@ fn main() {
     test_collect_empty_directory();
     test_rules_must_load();
     test_rules_before_threads();
+    test_intel_import();
 
     return assert_summary();
 }

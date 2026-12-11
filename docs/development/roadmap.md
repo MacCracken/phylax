@@ -118,7 +118,11 @@
   command
 - **Quarantine index:** changed under a lock, re-read and replaced atomically; concurrent
   managers keep every record, and a move that cannot be recorded is undone
-- Suite 575 → **607**, on x86_64 and aarch64
+- **`.yar` parser reports errors** with their line and refuses the file; it skipped unknown
+  syntax or took it as true, and `rules validate` passed it. String escapes decoded
+- **`phylax intel import` rules match their hash**, through `hash.sha256(0, filesize)`; they
+  matched every file. Rule matches inside archives are named
+- Suite 575 → **772**, on x86_64 and aarch64
 
 ## Backlog
 
@@ -190,8 +194,9 @@
 ### CLI rules files beyond `.yar`
 - `--rules` / `rules_path` take `.yar` only; TOML rules load through
   `yara_engine_load_rules_toml` (library API). Dispatch on extension if wanted.
-- The `.yar` parser does not report syntax errors: `rules validate` prints `[OK]` for
-  `rule Bad { strings: $a = condition: }}}`, and a scan loads what is left of the rule.
+- YARA syntax still missing from the `.yar` parser (reported as an error since 1.3.5):
+  regular expressions, hex wildcards / jumps / alternatives, `wide`, `fullword`, `$a at N`,
+  `#a`, `any of ($a*)`, `uint16(…)`. Most published rule sets need several of these.
 
 ### Quarantine callers
 - Releasing a file replaces whatever is now at its original path.

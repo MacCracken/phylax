@@ -25,10 +25,62 @@ fn test_archive_scanning() {
     assert(vec_len(findings) >= 0, "zip scan doesn't crash");
 }
 
+# The finding for rule `name`, or 0.
+fn finding_for(findings, name) {
+    for (var i = 0; i < vec_len(findings); i = i + 1) {
+        var f = vec_get(findings, i);
+        if (str_eq(load64(f + 24), str_from(name))) { return f; }
+    }
+    return 0;
+}
+
+# A rule match inside an archive is a ThreatFinding like any other. Until 1.3.5 the
+# archive scanners pushed the engine's own record, so its rule name was a Vec's memory.
+fn check_embedded_match(findings, where) {
+    var f = finding_for(findings, "IsPE");
+    assert(f != 0, "the embedded file's rule match is named");
+    if (f == 0) { return 0; }
+    assert(str_eq(load64(f + 32), str_from("File contains PE executable header")), "and described");
+    assert_eq(load64(f + 16), SEVERITY_INFO, "with the rule's severity");
+    assert_eq(load64(f + 8), CATEGORY_CUSTOM_RULE, "its category");
+    assert(str_eq(load64(load64(f) + 8), str_from(where)), "and the embedded target");
+    assert(load64(f + 48) > 0, "and a timestamp");
+    return 0;
+}
+
+fn test_archive_rule_matches() {
+    test_group("archive_rule_matches");
+    var body = "MZ and then some text";
+    var blen = strlen(body);
+
+    # A stored ZIP entry: 30-byte local header, the name "a", the file.
+    var zip = alloc(256);
+    memset(zip, 0, 256);
+    store32(zip, 0x04034B50);
+    store32(zip + 18, blen);
+    store32(zip + 22, blen);
+    store8(zip + 26, 1);
+    store8(zip + 30, 97);
+    memcpy(zip + 31, body, blen);
+    check_embedded_match(zip_scan_entries(zip, 256, 0, 3), "embedded");
+
+    # A TAR entry: one 512-byte header with an octal size, then the file.
+    var tar = alloc(2048);
+    memset(tar, 0, 2048);
+    store8(tar, 97);
+    memcpy(tar + 124, "00000000025", 11);  # 21 bytes
+    store8(tar + 156, 48);
+    memcpy(tar + 512, body, blen);
+    assert_eq(blen, 21, "the size field says what the body is");
+    check_embedded_match(tar_scan_entries(tar, 2048, 0, 3), "tar-embedded");
+    return 0;
+}
+
 fn main() {
     phylax_init();
 
     test_archive_scanning();
+    test_archive_rule_matches();
 
     return assert_summary();
 }
