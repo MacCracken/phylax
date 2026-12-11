@@ -217,29 +217,9 @@ fn run_scan(path, rules_path) {
     var analysis = analyze(data_ptr, data_len);
     escalate_severity(load64(result + 8), analysis);
 
-    # Step 4: Archive scanning (ZIP stored entries, GZIP detection)
-    var ftype = detect_file_type(data_ptr, data_len);
-    if (ftype == FILETYPE_ZIP) {
-        var archive_findings = zip_scan_entries(data_ptr, data_len, rules_path, ARCHIVE_MAX_DEPTH);
-        var narch = vec_len(archive_findings);
-        for (var i = 0; i < narch; i = i + 1) {
-            vec_push(load64(result + 8), vec_get(archive_findings, i));
-        }
-    }
-    if (ftype == FILETYPE_GZIP) {
-        var gz_findings = gzip_scan(data_ptr, data_len, rules_path);
-        var ngz = vec_len(gz_findings);
-        for (var i = 0; i < ngz; i = i + 1) {
-            vec_push(load64(result + 8), vec_get(gz_findings, i));
-        }
-    }
-    if (ftype == FILETYPE_TAR || (ftype == FILETYPE_UNKNOWN && detect_tar(data_ptr, data_len) == 1)) {
-        var tar_findings = tar_scan_entries(data_ptr, data_len, rules_path, ARCHIVE_MAX_DEPTH);
-        var ntar = vec_len(tar_findings);
-        for (var i = 0; i < ntar; i = i + 1) {
-            vec_push(load64(result + 8), vec_get(tar_findings, i));
-        }
-    }
+    # Step 4: Archive scanning (uncompressed ZIP and TAR entries; what cannot be
+    # scanned is noted as a finding)
+    archive_scan_into(load64(result + 8), data_ptr, data_len, rules_path, ARCHIVE_MAX_DEPTH);
 
     # Record scan duration
     var end_time = clock_epoch_secs();

@@ -177,12 +177,13 @@ fn test_archive_hostile() {
     assert_eq(vec_len(gzip_scan(0, 256, 0)), 0, "gzip_scan(null) = empty");
 
     # Depth guard: max_depth <= 0 must terminate immediately, which is what
-    # bounds recursive archive expansion (zip-bomb protection).
+    # bounds recursive archive expansion (zip-bomb protection). Since 1.3.5 it says
+    # so: one note that the contents were not scanned, and nothing else.
     var d = alloc(256);
     for (var i = 0; i < 256; i = i + 1) { store8(d + i, 0); }
-    assert_eq(vec_len(zip_scan_entries(d, 256, 0, 0)), 0, "zip depth 0 = empty");
-    assert_eq(vec_len(tar_scan_entries(d, 256, 0, 0)), 0, "tar depth 0 = empty");
-    assert_eq(vec_len(zip_scan_entries(d, 256, 0, 0 - 1)), 0, "zip negative depth = empty");
+    assert_eq(vec_len(zip_scan_entries(d, 256, 0, 0)), 1, "zip depth 0 = only the note");
+    assert_eq(vec_len(tar_scan_entries(d, 256, 0, 0)), 1, "tar depth 0 = only the note");
+    assert_eq(vec_len(zip_scan_entries(d, 256, 0, 0 - 1)), 1, "zip negative depth = only the note");
 }
 
 fn main() {

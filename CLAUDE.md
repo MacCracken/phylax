@@ -43,7 +43,7 @@ an explicit `include "lib/X.cyr"` in that module (see the `lib/math.cyr` include
 at the top of `src/analyze.cyr`), or distlib refuses and writes no sidecar.
 
 The test suite is split per-module under `tests/test_*.tcyr` (18 files, plus
-`tests/phylax-core.tcyr`; 772 assertions total as of 1.3.5, on x86_64 AND aarch64) so a
+`tests/phylax-core.tcyr`; 786 assertions total as of 1.3.5, on x86_64 AND aarch64) so a
 crash in one module doesn't poison the rest of the run. Add a new module's tests as
 `tests/test_<module>.tcyr`; CI picks up `tests/*.tcyr` automatically.
 
@@ -150,7 +150,7 @@ src/lib_core.cyr      — detection-only include list, matches [lib.core] profil
 src/<module>.cyr      — 18 modules (types, agnos_compat, utils, analyze, strings, script, hashing,
                         pe, elf, archive, yara, queue, quarantine, report,
                         integration, cli)
-tests/test_*.tcyr     — per-module test files (18 files + phylax-core, 772 assertions)
+tests/test_*.tcyr     — per-module test files (18 files + phylax-core, 786 assertions)
 tests/phylax-core.tcyr — [lib.core] smoke test (proves core compiles standalone)
 tests/phylax.bcyr     — full benchmarks
 tests/phylax-core.bcyr — [lib.core] benchmarks

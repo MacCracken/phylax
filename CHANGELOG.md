@@ -27,6 +27,9 @@ dependency or toolchain changes.
 - **`phylax-intel.yar` files written by 1.3.4 or older are refused:** they start with `#`,
   which is not a comment in YARA. Their rules matched every file. *Migration:* run
   `phylax intel import` again.
+- **A ZIP with compressed entries now has an INFO finding**, so `scan` exits 1 for it at
+  the default threshold, as it always has for a GZIP. That includes `.docx`, `.jar` and
+  `.whl` files. *Migration:* pass `--severity-threshold low` to ignore the note.
 - **Library:** `yara_engine_load_rules_yar` returns -1 and loads nothing when the source
   has an error, and `yara_parse_rules` leaves out the rules that have one. Both log each
   error; the new `yara_parse_rules_checked` returns them.
@@ -78,6 +81,11 @@ dependency or toolchain changes.
 - **A rule match inside a ZIP or TAR names its rule.** The archive scanners stored the
   engine's own record as a finding, so the name and description were printed from
   unrelated memory.
+- **An archive that was not scanned in full says so**, as an INFO finding
+  (`compressed_archive`). Only a top-level GZIP did. A ZIP entry that is compressed,
+  encrypted, streamed, damaged or too large was passed over, as was a `.gz` inside a
+  ZIP, anything past 1024 entries and an archive nested more than three deep; if nothing
+  else matched, the file was `[ok]`.
 
 ### Fixed — quarantine index
 
@@ -93,8 +101,11 @@ dependency or toolchain changes.
 
 ### Verified
 
-- Suite 575 → **772 assertions** across 19 files, on x86_64 and aarch64.
-- 55,000 generated and mutated `.yar` files: no crash, and none took longer than its
+- Suite 575 → **786 assertions** across 19 files, on x86_64 and aarch64.
+- 15,000 mutated ZIP and TAR files: no crash or hang. On 165 real ZIP files the number of
+  entries reported as not scanned matches Python's `zipfile` for all but 4, which are
+  ZIP64.
+- 100,000 generated and mutated `.yar` files: no crash, and none took longer than its
   batch of 200, 0.04 s.
 - Stress: 40 quarantines, 20 releases and 60 listings at once over 40 files, 40 rounds.
   Every stored file had a record, and every file kept its contents. With the lock taken
@@ -102,7 +113,7 @@ dependency or toolchain changes.
 - agnos 1.57.19 in QEMU (OVMF): `--rules` with a good and a missing file, quarantine and
   restore after a reboot, and 64 quarantines from groups of eight processes on 4 cores,
   all recorded and byte-identical. 16 of the 19 test files build for agnos and pass
-  there (584 assertions). Not run on hardware.
+  there (598 assertions). Not run on hardware.
 
 ### Known / not fixed
 
@@ -111,7 +122,8 @@ dependency or toolchain changes.
   quarantine subcommand, and the MCP tool `phylax_quarantine` is declared with no
   handler.
 - Compressed archive entries are not unpacked, so neither a rule nor a hash matches a
-  file inside a deflated ZIP or a GZIP.
+  file inside a deflated ZIP or a GZIP. The scan notes it. ZIP64 entries are not read
+  either, and are noted the same way.
 - TOML rules (library only) still take `type = "regex"` as literal text and a `?` in a
   hex value as 0.
 

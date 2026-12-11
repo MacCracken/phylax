@@ -76,11 +76,169 @@ fn test_archive_rule_matches() {
     return 0;
 }
 
+# ----------------------------------------------------------------
+# What an archive scan leaves out, it says. Until 1.3.5 only a top-level GZIP did: a
+# compressed or encrypted ZIP entry and anything past a limit were passed over, and
+# the archive was reported `[ok]`.
+# ----------------------------------------------------------------
+
+var Z_BUF = 0;
+var Z_LEN = 0;
+
+fn z_start() {
+    Z_BUF = alloc(65536);
+    memset(Z_BUF, 0, 65536);
+    Z_LEN = 0;
+    return 0;
+}
+
+# Append a ZIP entry named "a" whose header gives these sizes, holding `body`.
+fn z_entry(method, flags, comp, uncomp, body, blen) {
+    var h = Z_BUF + Z_LEN;
+    store32(h, ZIP_SIG_LOCAL);
+    store8(h + 6, flags);
+    store8(h + 8, method);
+    store32(h + 18, comp);
+    store32(h + 22, uncomp);
+    store8(h + 26, 1);
+    store8(h + 30, 97);
+    memcpy(h + 31, body, blen);
+    Z_LEN = Z_LEN + 31 + blen;
+    return 0;
+}
+
+# Append a bare signature: the start of the central directory, or a data descriptor.
+fn z_sig(sig, len) {
+    store32(Z_BUF + Z_LEN, sig);
+    Z_LEN = Z_LEN + len;
+    return 0;
+}
+
+# The notes the ZIP gives, joined with "|".
+fn z_notes() {
+    return notes_of(zip_scan_entries(Z_BUF, Z_LEN, 0, 3));
+}
+
+fn notes_of(findings) {
+    var out = str_from("");
+    for (var i = 0; i < vec_len(findings); i = i + 1) {
+        var f = vec_get(findings, i);
+        if (str_eq(load64(f + 24), str_from("compressed_archive"))) {
+            if (str_len(out) > 0) { out = str_cat(out, str_from("|")); }
+            out = str_cat(out, load64(f + 32));
+        }
+    }
+    return out;
+}
+
+fn z_expect(want, what) {
+    var got = z_notes();
+    var ok = str_eq(got, str_from(want));
+    if (ok == 0) { str_println(str_cat(str_from("    got: "), got)); }
+    assert(ok, what);
+    return 0;
+}
+
+fn test_zip_notes() {
+    test_group("zip_notes");
+    var one = "ZIP archive: 1 entry not scanned (compressed, encrypted, too large or damaged)";
+
+    z_start();
+    z_entry(0, 0, 5, 5, "plain", 5);
+    z_entry(0, 0, 0, 0, "", 0);
+    z_entry(8, 0, 7, 0, "0000000", 7);
+    z_sig(ZIP_SIG_CENTRAL, 46);
+    z_expect("", "stored and empty entries are all there is: no note");
+
+    z_start();
+    z_entry(8, 0, 5, 90, "xxxxx", 5);
+    z_entry(0, 0, 5, 5, "plain", 5);
+    z_sig(ZIP_SIG_CENTRAL, 46);
+    z_expect(one, "a deflated entry is noted");
+
+    z_start();
+    z_entry(0, 1, 17, 5, "xxxxxxxxxxxxxxxxx", 17);
+    z_sig(ZIP_SIG_CENTRAL, 46);
+    z_expect(one, "so is an encrypted one");
+
+    z_start();
+    z_entry(0, 0, 40, 1, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 40);
+    z_entry(8, 0, 40, 0, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 40);
+    z_sig(ZIP_SIG_CENTRAL, 46);
+    z_expect("ZIP archive: 2 entries not scanned (compressed, encrypted, too large or damaged)",
+      "and one whose sizes hide its data");
+
+    z_start();
+    z_entry(8, 8, 0, 0, "xxxxx", 5);
+    z_expect("ZIP archive: 1 entry not scanned (compressed, encrypted, too large or damaged)|ZIP archive: reading stopped after entry 1; nothing beyond it was scanned",
+      "a streamed entry ends the walk, and that is noted");
+
+    z_start();
+    z_entry(0, 8, 5, 5, "plain", 5);
+    z_sig(ZIP_SIG_DESCRIPTOR, 16);
+    z_entry(0, 0, 5, 5, "plain", 5);
+    z_sig(ZIP_SIG_CENTRAL, 46);
+    z_expect("", "a data descriptor after a known size is stepped over");
+
+    z_start();
+    z_entry(0, 0, 5, 5, "plain", 5);
+    z_expect("ZIP archive: reading stopped after entry 1; nothing beyond it was scanned", "an archive that just ends is noted");
+
+    z_start();
+    var gz = alloc(16);
+    memset(gz, 0, 16);
+    store8(gz, 0x1F);
+    store8(gz + 1, 0x8B);
+    store8(gz + 2, 8);
+    z_entry(0, 0, 16, 16, gz, 16);
+    z_sig(ZIP_SIG_CENTRAL, 46);
+    assert(phylax_str_contains(z_notes(), str_from("GZIP compressed archive")), "a .gz inside a ZIP is noted");
+    return 0;
+}
+
+fn test_archive_limits_noted() {
+    test_group("archive_limits_noted");
+    z_start();
+    for (var i = 0; i < ARCHIVE_MAX_ENTRIES; i = i + 1) { z_entry(0, 0, 1, 1, "x", 1); }
+    z_sig(ZIP_SIG_CENTRAL, 46);
+    z_expect("", "a ZIP of exactly the limit is scanned whole");
+    Z_LEN = Z_LEN - 46;
+    z_entry(0, 0, 1, 1, "x", 1);
+    z_sig(ZIP_SIG_CENTRAL, 46);
+    z_expect("ZIP archive: reading stopped after entry 1024; nothing beyond it was scanned", "one more is noted");
+
+    z_start();
+    z_entry(0, 0, 5, 5, "plain", 5);
+    z_sig(ZIP_SIG_CENTRAL, 46);
+    var deep = notes_of(zip_scan_entries(Z_BUF, Z_LEN, 0, 0));
+    assert(str_eq(deep, str_from("ZIP archive nested too deeply; its contents were not scanned")), "past the depth limit is noted");
+
+    # A TAR of one-byte files, each a header and a padded block.
+    var n = ARCHIVE_MAX_ENTRIES + 1;
+    var tar = alloc((n + 1) * 1024);
+    memset(tar, 0, (n + 1) * 1024);
+    for (var i = 0; i < n; i = i + 1) {
+        var h = tar + i * 1024;
+        store8(h, 97);
+        memcpy(h + 124, "00000000001", 11);
+        store8(h + 156, 48);
+        store8(h + 512, 120);
+    }
+    var over = notes_of(tar_scan_entries(tar, (n + 1) * 1024, 0, 3));
+    assert(str_eq(over, str_from("TAR archive: reading stopped after entry 1024; nothing beyond it was scanned")), "a TAR past the limit is noted");
+    assert_eq(str_len(notes_of(tar_scan_entries(tar, (n - 1) * 1024, 0, 3))), 0, "one of exactly the limit is not");
+    var cut = notes_of(tar_scan_entries(tar, 512, 0, 3));
+    assert(str_eq(cut, str_from("TAR archive: 1 entry not scanned (compressed, encrypted, too large or damaged)")), "a TAR cut short is noted");
+    return 0;
+}
+
 fn main() {
     phylax_init();
 
     test_archive_scanning();
     test_archive_rule_matches();
+    test_zip_notes();
+    test_archive_limits_noted();
 
     return assert_summary();
 }

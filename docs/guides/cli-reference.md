@@ -55,7 +55,7 @@ phylax scan [OPTIONS] <PATHS...>
 2. Binary analysis: entropy, chi-squared, magic bytes, SHA-256
 3. YARA engine: 7 built-in rules + custom rules
 4. Severity escalation (entropy+polyglot, executable type, multiple signals)
-5. Archive scanning: ZIP stored entries (recursive, depth 3), TAR, GZIP detection
+5. Archive scanning: uncompressed ZIP and TAR entries (recursive, depth 3). What is not scanned, such as a compressed or encrypted entry, is an INFO finding named `compressed_archive`
 6. Baseline filtering via `.phylax-ignore` (if present)
 
 **Exit Codes:**
@@ -66,6 +66,9 @@ phylax scan [OPTIONS] <PATHS...>
 | 1 (default) | Findings at or above severity threshold |
 | N | Custom exit code via `--exit-code` |
 | 2 | Incomplete: something could not be read or nothing was scanned (since 1.3.4), or the rules file could not be used (since 1.3.5) |
+
+An archive with compressed entries has an INFO finding, so it exits 1 at the default
+threshold; `--severity-threshold low` ignores it.
 
 Findings win over an incomplete scan. Avoid `--exit-code 2`: it makes the two
 indistinguishable.

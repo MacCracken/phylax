@@ -122,7 +122,8 @@
   syntax or took it as true, and `rules validate` passed it. String escapes decoded
 - **`phylax intel import` rules match their hash**, through `hash.sha256(0, filesize)`; they
   matched every file. Rule matches inside archives are named
-- Suite 575 → **772**, on x86_64 and aarch64
+- **An archive not scanned in full says so**; compressed and encrypted ZIP entries were `[ok]`
+- Suite 575 → **786**, on x86_64 and aarch64
 
 ## Backlog
 

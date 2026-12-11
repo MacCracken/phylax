@@ -108,7 +108,7 @@ File Path
          ▼
 ┌─────────────────┐
 │ Escalation       │ ← entropy+polyglot→Critical, executable→High
-│ Archive Scan     │ ← ZIP stored, TAR, GZIP (recursive, depth 3)
+│ Archive Scan     │ ← ZIP stored, TAR (recursive, depth 3); the rest noted
 │ Baseline Filter  │ ← .phylax-ignore suppression
 └────────┬────────┘
          │

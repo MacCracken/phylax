@@ -36,7 +36,7 @@ belong there.
 | `test_strings.tcyr` | strings | ASCII + UTF-16 extraction, printable byte checks |
 | `test_pe.tcyr` | pe_parser | Not-PE rejection, too-short, minimal valid header, imports |
 | `test_elf.tcyr` | elf_parser | Not-ELF rejection, minimal 64-bit header, security features |
-| `test_archive.tcyr` | archive, archive_rule_matches | ZIP / TAR / GZIP entry walking |
+| `test_archive.tcyr` | archive, archive_rule_matches, zip_notes, archive_limits_noted | ZIP / TAR / GZIP entry walking |
 | `test_yara.tcyr` | yara, yara_engine, yara_toml_rules, yara_native_rules, yar_syntax_errors, yar_unsupported, yar_errors_per_rule, yar_applied, yar_limits, yar_sha256 | Engine creation, pattern matching, non-matching |
 | `test_queue.tcyr` | queue | Empty, enqueue/dequeue, priority ordering, capacity |
 | `test_ssdeep.tcyr` | ssdeep | Empty, single byte, determinism |
