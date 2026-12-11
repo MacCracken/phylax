@@ -228,13 +228,26 @@ jobs:
         # appear: shell-out, writes to system paths, unbounded stack
         # buffers, raw exec syscalls outside the orchestrator path.
         # Matches code lines only — comments (#) are skipped.
+        #
+        # ⚠ Patterns are extended regular expressions (grep -E), and a pattern grep
+        # rejects fails the scan. Until 1.4.0 they went to plain grep, where the `\(`
+        # of the two shell-out checks opens a group that is never closed; the error
+        # was sent to /dev/null, so those two checks passed whatever src/ contained.
         run: |
           FAIL=0
           scan() {
             local label="$1"; shift
             local pat="$1"; shift
-            local hits
-            hits=$(grep -rn "$pat" src/ 2>/dev/null | awk -F: '
+            local found hits rc=0
+            found=$(grep -rnE "$pat" src/) || rc=$?
+            if [ "$rc" -gt 1 ]; then
+              echo "FAIL: $label (grep could not run this check)"
+              FAIL=1
+              return 0
+            elif [ "$rc" -eq 1 ]; then
+              return 0  # no line matched
+            fi
+            hits=$(printf '%s\n' "$found" | awk -F: '
               { line=$3; for(i=4;i<=NF;i++) line=line":"$i;
                 sub(/^[[:space:]]+/,"",line);
                 if (substr(line,1,1) != "#") print $1":"$2":"line }')

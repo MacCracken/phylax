@@ -54,6 +54,9 @@ changes.
 - **`UPXPacked` finds packed Linux programs.** It looked for Windows section names, which
   they do not have. Checked against UPX's own packed release.
 - **phylax does not detect itself.** 1.3.5 found five threats in its own program.
+- **CI's security scan checks for shell commands.** Its two checks for `system()` and
+  `sys_system()` had a pattern `grep` rejects, with the error hidden, so they passed whatever
+  the source contained. phylax has no such call. A pattern that cannot run now fails the scan.
 
 ### Performance
 
@@ -70,7 +73,7 @@ changes.
 
 ### Verified
 
-- Suite 786 → **976 assertions** across 20 files, on x86_64 and aarch64. Of 43 deliberate
+- Suite 786 → **979 assertions** across 20 files, on x86_64 and aarch64. Of 43 deliberate
   faults in the new code the tests catch 42; the other does not change what the rule matches.
 - False positives: 240,250 files assumed clean (`/usr/bin`, `/usr/lib`, `/usr/share`,
   WordPress, the 16 tools of the first agnos image). 15 of the 18 rules have none. The others
@@ -80,7 +83,7 @@ changes.
 - agnos 1.57.19 in QEMU (OVMF): the EICAR file and a ZIP holding it are found and exit 1,
   ordinary tools are `[ok]`, and the notes for partly scanned archives still exit 1. 1.3.5,
   run beside it, calls the EICAR file clean. 17 of the 20 test files build for agnos and pass
-  there (780 assertions). Not run on hardware.
+  there (783 assertions). Not run on hardware.
 
 ### Known / not fixed
 

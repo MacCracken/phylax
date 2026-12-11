@@ -127,7 +127,7 @@ Phylax is written in [Cyrius](https://github.com/MacCracken/cyrius) and compiles
 
 ```bash
 CYRIUS_DCE=1 cyrius build src/main.cyr build/phylax   # ~0.96 MB static binary (1.4.0)
-for t in tests/*.tcyr; do cyrius test "$t"; done      # 976 assertions across 20 files
+for t in tests/*.tcyr; do cyrius test "$t"; done      # 979 assertions across 20 files
 for t in tests/*.tcyr; do cyrius test --aarch64 "$t"; done   # the same suite on aarch64 (qemu)
 cyrius bench tests/phylax.bcyr                        # benchmark groups
 ```

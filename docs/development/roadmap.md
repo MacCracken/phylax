@@ -133,7 +133,7 @@
 - **Polyglot and embedded-program checks read headers** instead of looking for magic numbers;
   209 of 2,301 files in one `/usr/bin` had been HIGH or CRITICAL
 - **One search pass for all patterns**: 3.35 ms → 0.15 ms per 64 KiB, with more rules
-- Suite 786 → **976**, on x86_64 and aarch64; 780 of them on agnos in QEMU
+- Suite 786 → **979**, on x86_64 and aarch64; 783 of them on agnos in QEMU
 
 ## Backlog
 

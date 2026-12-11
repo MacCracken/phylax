@@ -179,6 +179,11 @@ fn test_linux_programs() {
     var two = str_cat(xor22("/bin/busybox MIRAI"), xor22("zollard"));
     fires("MiraiBot", elf_with(2, two), "two Mirai strings in an ELF program");
     quiet(elf_with(2, xor22("zollard")), "one is not enough");
+    var resolver = str_cat(xor22("/etc/resolv.conf"), xor22("nameserver"));
+    fires("MiraiBot", elf_with(2, resolver), "the two its attack code uses");
+    var rest = str_cat(xor22("TSource Engine Query"), xor22("server: cloudflare-nginx"));
+    fires("MiraiBot", elf_with(2, rest), "two more of them");
+    fires("MiraiBot", elf_with(2, str_cat(xor22("MIRAI: applet not found"), xor22("zollard"))), "and the last");
     quiet(elf_with(2, str_from("zollard /bin/busybox nameserver")), "the plain words are not encoded");
     quiet(two, "and outside a program they are only bytes");
 
@@ -246,7 +251,17 @@ fn test_scripts() {
     fires("WebShell", str_from("<?php @eval($_POST['password']);?>"), "China Chopper, PHP");
     fires("WebShell", str_from("<%@ Page Language=\"Jscript\"%><%eval(Request.Item[\"password\"],\"unsafe\");%>"),
       "China Chopper, ASPX");
-    fires("WebShell", str_from("<?php system($_GET['cmd']); ?>"), "a command page");
+    var missed = 0;
+    var calls = str_split(str_from("eval assert system exec shell_exec passthru"), str_from(" "));
+    var sources = str_split(str_from("POST GET REQUEST"), str_from(" "));
+    for (var c = 0; c < vec_len(calls); c = c + 1) {
+        for (var v = 0; v < vec_len(sources); v = v + 1) {
+            var page = str_cat(str_cat(str_from("<?php "), vec_get(calls, c)), str_from("($_"));
+            page = str_cat(str_cat(page, vec_get(sources, v)), str_from("['cmd']); ?>"));
+            if (vec_len(rule_hits(page)) != 1) { missed = missed + 1; }
+        }
+    }
+    assert_eq(missed, 0, "a command page, with each of six calls and three request variables");
     fires("WebShell", str_from("<?php eval(base64_decode('aGk=')); ?>"), "a hidden page");
     quiet(str_from("<?php $name = htmlspecialchars($_POST['name']); curl_exec($ch); ?>"), "a form");
 
