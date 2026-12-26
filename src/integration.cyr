@@ -64,35 +64,35 @@ fn parse_triage_response(content, finding_id, model) {
 
     # Check for keywords in the response
     if (str_len(content) > 0) {
-        # Simple keyword matching for classification
-        var lower = content;  # Cyrius lacks str_lower; match as-is
+        # Simple keyword matching for classification, in any case. Until 1.4.1 only
+        # lower case was found, and "False Positive" needed a review.
+        var lower = str_lower(content);
         var has_fp = 0;
         var has_tp = 0;
 
         # Check for "false_positive" or "false positive"
-        var parts = str_split(content, str_from("false_positive"));
+        var parts = str_split(lower, str_from("false_positive"));
         if (vec_len(parts) > 1) { has_fp = 1; }
         if (has_fp == 0) {
-            parts = str_split(content, str_from("false positive"));
+            parts = str_split(lower, str_from("false positive"));
             if (vec_len(parts) > 1) { has_fp = 1; }
         }
 
         # Check for "true_positive" or "true positive"
-        parts = str_split(content, str_from("true_positive"));
+        parts = str_split(lower, str_from("true_positive"));
         if (vec_len(parts) > 1) { has_tp = 1; }
         if (has_tp == 0) {
-            parts = str_split(content, str_from("true positive"));
+            parts = str_split(lower, str_from("true positive"));
             if (vec_len(parts) > 1) { has_tp = 1; }
         }
 
-        if (has_fp == 1) {
+        # Text that names both ("a true positive, not a false positive") settles nothing.
+        if (has_fp == 1 && has_tp == 0) {
             store64(result + 8, str_from("false_positive"));
+        } elif (has_tp == 1 && has_fp == 0) {
+            store64(result + 8, str_from("true_positive"));
         } else {
-            if (has_tp == 1) {
-                store64(result + 8, str_from("true_positive"));
-            } else {
-                store64(result + 8, str_from("needs_review"));
-            }
+            store64(result + 8, str_from("needs_review"));
         }
     } else {
         store64(result + 8, str_from("needs_review"));
@@ -131,7 +131,7 @@ fn hoosh_triage_finding(base_url, model, finding) {
     var body_str = json_v_build(body);
 
     var resp = http_post(url, body_str, "application/json");
-    if (resp == 0) {
+    if (http_status(resp) == 0) {
         var msg = str_from("hoosh: HTTP request failed");
         sakshi_error(str_data(msg), str_len(msg));
         return 0;
@@ -168,6 +168,16 @@ fn hoosh_triage_finding(base_url, model, finding) {
 # ================================================================
 # Daimon Client — Agent registration (synchronous)
 # ================================================================
+
+# 1 when the server took the request: any 2xx status. http_post answers status 0 when
+# there was no server, and until 1.4.1 its callers tested the struct's address for 0,
+# which it never is, so a heartbeat to nobody counted as sent.
+fn _http_accepted(resp) {
+    var status = http_status(resp);
+    if (status < 200) { return 0; }
+    if (status > 299) { return 0; }
+    return 1;
+}
 
 # Validate an agent ID: reject path separators and traversal characters.
 fn daimon_validate_agent_id(agent_id) {
@@ -209,7 +219,7 @@ fn daimon_register(base_url) {
     var body_str = json_v_build(body);
 
     var resp = http_post(url, body_str, "application/json");
-    if (resp == 0) {
+    if (http_status(resp) == 0) {
         var msg = str_from("daimon: registration failed - no response");
         sakshi_error(str_data(msg), str_len(msg));
         return 0;
@@ -258,7 +268,7 @@ fn daimon_heartbeat(base_url, agent_id) {
     var body_str = json_v_build(body);
 
     var resp = http_post(str_to_cstr(url), body_str, "application/json");
-    if (resp == 0) {
+    if (_http_accepted(resp) == 0) {
         var msg = str_from("daimon: heartbeat failed");
         sakshi_warn(str_data(msg), str_len(msg));
         return 0;
@@ -274,8 +284,8 @@ fn daimon_deregister(base_url, agent_id) {
         return 0;
     }
 
-    # Daimon expects a DELETE, but Cyrius HTTP only has post/get.
-    # Use POST with _method override as a workaround.
+    # Daimon's own API for this is DELETE /v1/agents/{id} since daimon 2.3; see "The daimon
+    # client" in docs/development/roadmap.md.
     var url = str_cat(base_url, str_from("/v1/agents/"));
     url = str_cat(url, agent_id);
     url = str_cat(url, str_from("/deregister"));
@@ -286,7 +296,7 @@ fn daimon_deregister(base_url, agent_id) {
     var body_str = json_v_build(body);
 
     var resp = http_post(str_to_cstr(url), body_str, "application/json");
-    if (resp == 0) {
+    if (_http_accepted(resp) == 0) {
         var msg = str_from("daimon: deregister failed");
         sakshi_warn(str_data(msg), str_len(msg));
         return 0;

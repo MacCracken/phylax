@@ -4,7 +4,7 @@
 
 > **Name**: Phylax (Greek: φύλαξ) — guardian, watchman. Real-time threat detection with YARA rules, binary analysis, and LLM-assisted triage.
 
-[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
+[![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 
 ---
 
@@ -23,37 +23,38 @@
 | **Severity escalation** | Auto-escalation based on combined signals |
 | **Watch mode** | inotify filesystem monitoring with auto-scan |
 | **LLM triage** | Findings sent to hoosh for classification via `/v1/chat/completions` |
-| **MCP tools** | Bote integration — 5 tools, 2 handlers (always available) |
-| **Daemon** | Unix socket listener with daimon lifecycle (register, heartbeat, deregister) |
+| **MCP tools** | Five tools for a bote MCP server, two of them with a handler (library only) |
+| **Daemon** | Unix socket listener, one path per connection. The library also has daimon calls (register, heartbeat, deregister), which no command uses |
 | **Reports** | JSON, Markdown, and SARIF v2.1.0 threat reports with severity summary |
 | **Quarantine** | File quarantine/release with persistent index |
 
-## Modules (single src/main.cyr)
+## Modules
 
-All 22 Rust modules ported into a single Cyrius source file:
+One file each in `src/`. `src/lib.cyr` lists the library's modules, `src/lib_core.cyr` those
+of the smaller `core` bundle, which only detects. `src/main.cyr` is the program.
 
-| Module | Description |
-|--------|-------------|
-| `types` | ScanTarget, FindingSeverity, FindingCategory, ThreatFinding, ScanResult, ScanConfig — integer constants with helper functions |
-| `error` | PhylaxError codes |
-| `analyze` | Entropy, chi-squared, magic bytes, SHA-256, polyglot detection, severity escalation |
-| `strings` | ASCII + UTF-16 LE string extraction |
-| `script` | Script language classification and obfuscation detection |
-| `ssdeep` | Context-triggered piecewise hashing with Levenshtein comparison |
-| `tlsh` | Trend locality-sensitive hashing with Pearson hash table |
-| `pe` | PE header parsing — sections, imports, exports, Rich header, TLS, imphash |
-| `elf` | ELF parsing — 32/64-bit, sections, symbols, dynamic libraries, security features |
-| `yara` | YARA rule engine — patterns, conditions, constraints, TOML loading |
-| `yara_parser` | Native .yar lexer (33 token types) + recursive-descent parser |
-| `queue` | Priority scan queue (vec-backed, capacity limited) |
-| `quarantine` | File quarantine/release with JSON index persistence |
-| `report` | ThreatReport generation (JSON, Markdown, SARIF) |
-| `hoosh` | HooshClient — LLM triage via hoosh chat completions API |
-| `daimon` | DaimonClient — agent registration, heartbeat, deregistration |
-| `ai` | AgentRegistration, capability constants |
-| `bote_tools` | Bote MCP tool registration — 5 tools, 2 handlers |
-| `watch` | Filesystem watch mode via inotify syscalls |
-| `main` | CLI entry point — scan, report, watch, rules, status |
+| Module | In `core` | Description |
+|--------|:---------:|-------------|
+| `types` | yes | Severity, category and file-type constants, the finding and result structs, the baseline filter |
+| `agnos_compat` | yes | What agnos does differently and the standard library does not bridge |
+| `utils` | yes | Bounds check, byte search, hex, reading files, HTTP POST |
+| `analyze` | yes | Entropy, chi-squared, magic bytes, SHA-256, polyglot and embedded-program checks, severity escalation |
+| `strings` | yes | ASCII and UTF-16 LE string extraction |
+| `script` | yes | Script language classification and obfuscation detection |
+| `hashing` | yes | SSDEEP and TLSH |
+| `pe` | yes | PE headers — sections, imports, exports, Rich header, TLS callbacks, import hash |
+| `elf` | yes | ELF, 32- and 64-bit — sections, segments, symbols, needed libraries, security features |
+| `archive` | yes | Entries of ZIP and TAR files that are not compressed; what is compressed is reported as not scanned |
+| `yara` | yes | YARA rules — the search, conditions, TOML loading, the `.yar` parser |
+| `rules` | yes | The built-in rules |
+| `report` | yes | JSON, Markdown and SARIF reports |
+| `queue` | | Priority scan queue |
+| `quarantine` | | Quarantine and release, with a JSON index |
+| `integration` | | hoosh triage, the daimon calls, bote's MCP tools |
+| `cli` | not a library module | The commands: scan, report, watch, rules, intel, daemon, status |
+
+`syscall_x86_64_linux` and `syscall_aarch64_linux` hold no code at present; they are the place
+for a system call that the standard library lacks on one processor.
 
 ## Quick Start
 
@@ -65,22 +66,22 @@ phylax scan /path/to/suspicious.bin
 phylax scan /var/uploads/
 
 # Scan with YARA rules + LLM triage
-phylax scan /path/to/file --rules threats.toml --triage
+phylax scan /path/to/file --rules threats.yar --triage
 
 # Watch a directory for changes
-phylax watch /opt/artifacts --extensions bin,exe,dll --triage
+phylax watch /opt/artifacts --extensions bin,exe,dll
 
 # Generate a report
-phylax report /path/to/file -f markdown
+phylax report /path/to/file --format markdown
 
-# Run as daemon with orchestrator registration
-phylax daemon --register --daimon-url http://daimon:8090 --triage
+# Run as daemon, one path per connection on a Unix socket
+phylax daemon --socket /tmp/phylax.sock
 
 # List YARA rules
-phylax rules list --file threats.toml
+phylax rules list threats.yar
 
 # Validate YARA rules
-phylax rules validate --file threats.yar
+phylax rules validate threats.yar
 
 # Engine status
 phylax status
@@ -117,7 +118,7 @@ type = "hex"
 value = "7f454c46"
 ```
 
-Pattern types: `hex`, and `string` for a literal (in TOML rules every type other than `hex` is a literal — `regex` is not a regex there yet). Conditions: `all`, `any`, `at_least_N`. Constraints: `min_file_size`, `max_file_size`, `at_offset`.
+Pattern types: `hex`, and `string` for a literal (in TOML rules every type other than `hex` is a literal — `regex` is not a regex there yet). Conditions: `condition = "all"` (the default; any word phylax does not know counts as `all`) or `condition = "any"`. For at least N of the patterns write `condition_count = N`, which overrides `condition`. Constraints: `min_file_size`, `max_file_size`, `at_offset`.
 
 Native `.yar` files go to `--rules` and are checked by `phylax rules validate`; the supported syntax is in the [CLI reference](docs/guides/cli-reference.md#phylax-rules-validate).
 
@@ -126,30 +127,27 @@ Native `.yar` files go to `--rules` and are checked by `phylax rules validate`; 
 Phylax is written in [Cyrius](https://github.com/MacCracken/cyrius) and compiles to a single static binary.
 
 ```bash
-CYRIUS_DCE=1 cyrius build src/main.cyr build/phylax   # ~0.96 MB static binary (1.4.0)
-for t in tests/*.tcyr; do cyrius test "$t"; done      # 979 assertions across 20 files
+CYRIUS_DCE=1 cyrius build src/main.cyr build/phylax   # ~0.33 MB static binary (1.4.1)
+for t in tests/*.tcyr; do cyrius test "$t"; done      # 1,197 assertions across 21 files
 for t in tests/*.tcyr; do cyrius test --aarch64 "$t"; done   # the same suite on aarch64 (qemu)
 cyrius bench tests/phylax.bcyr                        # benchmark groups
 ```
 
 ### Dependencies
 
-- **Cyrius** 6.7.18 toolchain
+- **Cyrius** 6.7.24 toolchain
 - **stdlib** (34 modules): string, fmt, alloc, vec, str, syscalls, io, args, assert, hashmap, regex, fs, net, tagged, fnptr, atomic, sync, thread, bench, bounds, math, process, chrono, freelist, http, mmap, ct, keccak, random, slice, thread_local, bayan, sakshi, sigil — note `bayan` is the cyrius 6.1.25 carve that supplies the former `json`/`toml`/`csv`/`base64`/`bigint` stdlib modules
-- **sakshi** 2.5.10 — structured logging (folded stdlib module, not a git dep)
-- **sigil** 3.13.15 — SHA-256 (SHA-NI dispatch) (folded stdlib module, not a git dep)
-- **bayan** 1.11.1 — JSON/TOML (folded stdlib module, not a git dep)
-- **bote** 3.8.11 — MCP tool registry and dispatch (`dist/bote-core.cyr` transport-free bundle)
-- **majra** 2.13.0 — pubsub/counter (vestigial since bote-core dropped `events_majra`; staged, DCE-pruned)
-- **libro** 2.11.3 — belt-and-suspenders pin aligned to bote's transitive libro (DCE-pruned)
+- **sakshi** 2.7.1 — structured logging (folded stdlib module, not a git dep)
+- **sigil** 3.14.9 — SHA-256 (SHA-NI dispatch) (folded stdlib module, not a git dep)
+- **bayan** 1.11.7 — JSON/TOML (folded stdlib module, not a git dep)
+- **bote** 3.9.0 — MCP tool registry and dispatch (`dist/bote-core.cyr` transport-free bundle)
+- **majra** 2.13.1 — pubsub/counter (vestigial since bote-core dropped `events_majra`; staged, DCE-pruned)
+- **libro** 2.15.0 — belt-and-suspenders pin aligned to bote's transitive libro (DCE-pruned)
 
 Targets: x86_64 Linux and aarch64 Linux (the full suite runs on both; aarch64 under qemu in CI). AGNOS x86_64 (`cyrius build --agnos`) also works, without `watch` and `daemon`: it has no inotify or Unix sockets.
 
 Zero external runtime dependencies. No libc, no allocator, no async runtime.
 
-### Rust source
-
-
 ## License
 
-GPL-3.0
+GPL-3.0-only

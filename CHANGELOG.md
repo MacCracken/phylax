@@ -2,6 +2,156 @@
 
 All notable changes to Phylax will be documented in this file.
 
+## [1.4.1] - 2026-12-24
+
+**A crafted file no longer stops the scanner, and phylax moves to cyrius 6.7.24.** A
+69 KB ELF file whose interpreter entry points far outside the file ended `phylax scan` with a
+segmentation fault, and nothing was reported for the other files in the folder. Several
+fields of PE and ELF files were read past the end of the data. The daemon ended when a client
+hung up before its reply. phylax 1.4.0 has all of this. No command or option changes, and
+`scan` prints the same as 1.4.0 for `/usr/bin` and for Python's library folder.
+
+### Breaking
+
+Both concern programs that use phylax as a library. The commands are not affected.
+
+- **`ZIP_SIG_LOCAL` is now `PHYLAX_ZIP_SIG_LOCAL`.** The compression library in cyrius 6.7.24,
+  sankoch, declares a `const` of that name, and a program with sankoch and phylax 1.4.0 does
+  not compile there. The value is the same. *Migration:* if you read it from phylax, use the
+  new name.
+- **`dist/phylax.cyr` and `dist/phylax-core.cyr` need cyrius 6.7.21 or later,** for
+  `fl_allocator`. *Migration:* move your `cyrius` pin before you take phylax 1.4.1.
+
+### Security
+
+- **An ELF file could end `phylax scan`.** The interpreter's offset and size come from the
+  file, and only their sum was compared with its length. An offset below zero, or a sum that
+  wraps, passed. `scan` now finishes with exit 0 on both files that ended 1.4.0. The library's
+  `parse_elf` is the same code.
+- **Reads past the end of the file, in PE files:** the DLL, function and exported names and
+  the PDB path took up to 256 bytes (260 for the path) from wherever they start, also when
+  less was left. The bytes behind the data could show up in the result. The TLS callback list
+  and the image base were read without a full check too.
+- **And in ELF files:** the file states how large a program or section header is, and phylax
+  believed a size smaller than what it then read.
+- **The daemon survives a client that hangs up** before its reply. The reply was a plain
+  `write`, and the signal for a closed connection ends a program.
+- **Library: a TOML rule could end the program that scans with it.** For a rule with
+  `at_offset`, the sum of the offset and the pattern's length was compared with the length of
+  the data. Near the largest 64-bit number it wraps, and the scan read far outside the data.
+  No command loads TOML rules.
+- **Library: `yara_engine_scan` with a length and no buffer** ended the process for lengths of
+  68 to 128 bytes, where the EICAR rule applies. It now finds nothing, as for other lengths.
+
+### Fixed
+
+- **Tables and strings that phylax keeps now outlive the caller's allocation scopes.** Since
+  cyrius 6.7.19 a program can put every allocation in a scope of its own (`alloc_push`) and
+  take it all back. phylax's rule engine, version string and TLSH table were in it when phylax
+  was first used there. What phylax did next read other data, and in our test crashed.
+- **`phylax rules fetch` does not save a part of a rule file as if it were all of it.** It
+  reads at most 64 KiB, and of a 96,000-byte file 1.4.0 saved the first 65,332 bytes. A longer
+  answer, or one shorter than its `Content-Length`, is now an error, and nothing is saved.
+  **Where the server gives no `Content-Length`, a broken connection still cannot be told from
+  the end;** `rules fetch` then saves what came and prints a note.
+- **A full disk no longer costs the old rule file.** `rules fetch` and `intel import` emptied
+  it before they wrote the new one, and `rules fetch` did not notice the failed write. The new
+  file is now finished first and then takes the old one's place. A file of another user, or one
+  in a folder where you cannot create files, is still written in place.
+- **A request to hoosh sends all of its body.** `http_post` ignored how much of it was sent.
+  It also names the port in `Host` when that is not 80.
+- **Triage reads the model's plain-text verdict in any case**, and a text with both verdicts
+  is `needs_review`. 1.4.0 called that one a false positive.
+- **Library:** `daimon_heartbeat` and `daimon_deregister` report a failure when no server
+  answers, or when it answers with an error. They always reported success.
+- **Library: `at_offset` in a TOML rule means that offset.** A number that does not fit 64 bits
+  turned into another one: 2^63 meant "anywhere", and 2^64 + 2 meant 2. Such an offset now
+  matches nothing. `nocase` was ignored in a rule with `at_offset`. The finding's `offsets`
+  listed the places of the first pattern that was anywhere in the data, and now holds the
+  offset itself. `phylax_str_to_int` reads these numbers, and `--exit-code`: it now stops at
+  the largest and the smallest 64-bit number.
+
+### Changed
+
+- **CI checks names.** `scripts/check-names.sh` fails when a top-level name of phylax is also
+  one of the cyrius library or of a dependency, and when it meets a declaration it cannot read.
+- **CI and release download cyrius's installer before they run it.** A failed download ran an
+  empty script and passed.
+- The tests take away what they write under `/tmp`. Five of them left it there.
+- The LICENSE notice now says version 3 only, as the manifest always did. README and
+  CONTRIBUTING say GPL-3.0-only too.
+- Documentation: the README's examples used options phylax does not have. README, the
+  architecture overview and CONTRIBUTING described a single source file and other things that
+  are gone. The threat model and SECURITY.md named protections that phylax does not have,
+  among them a 30 s limit on requests to hoosh and a check of the paths it opens. The README
+  gave TOML rules a condition `at_least_N`, which phylax reads as `all`; what it has is
+  `condition_count = N`. The integration guide says that the daimon functions do not match
+  daimon 2.5.6.
+
+### Dependencies
+
+| | 1.4.0 | 1.4.1 |
+|---|---|---|
+| cyrius | 6.7.18 | 6.7.24 |
+| bote | 3.8.11 | 3.9.0 |
+| majra | 2.13.0 | 2.13.1 |
+| libro | 2.11.3 | 2.15.0 |
+| sakshi / sigil / bayan (in cyrius) | 2.5.10 / 3.13.15 / 1.11.1 | 2.7.1 / 3.14.9 / 1.11.7 |
+
+- The x86_64 program is 329 KB, from 957 KB: cyrius now removes unused data as well as
+  unused code. The aarch64 one is 2.51 MB, from 3.43 MB; there the unused code stays in the file.
+
+### Performance
+
+- All 19 benchmarks in `tests/phylax.bcyr` are faster than in 1.4.0 with cyrius 6.7.18, by
+  17 % to 80 %. The gain is cyrius's; no phylax code was changed for speed. The lowest
+  average of ten runs each, taken in turns on one busy machine:
+
+  | | 1.4.0 | 1.4.1 |
+  |---|---:|---:|
+  | SHA-256, 4 KB | 40.8 µs | 12.8 µs |
+  | Entropy, 1 MB | 8.47 ms | 6.16 ms |
+  | Built-in rules, 64 KiB | 0.353 ms | 0.294 ms |
+  | JSON report, 100 findings | 2.17 ms | 0.44 ms |
+
+- `phylax scan /usr/bin` takes 17.2 s of processor time there, from 30.6 s (the lowest of five
+  runs each, all threads together).
+
+### Verified
+
+- Suite 979 → **1,197 assertions** across 21 files, on x86_64 and on aarch64 (under qemu).
+- 130 deliberate faults, one at a time, in the code that this release adds: the tests catch
+  124. Of the others, two change which message is logged, two replace a send loop by one call,
+  which sends everything too on the test's connection, one takes out a guard for an allocation
+  of 32 bytes that fails, and one shortens a length that the next function checks again.
+- `rules fetch` and `intel import` on a disk of 16 KB: 1.4.0 left a part of the new file, 1.4.1
+  leaves the old one.
+- The fuzz target passes, also with `--poison`.
+- A program that uses each bundle together with sankoch builds and runs, on x86_64 and aarch64,
+  and compiles for agnos.
+
+### Known / not fixed
+
+- `tlsh_hash` sorts its buckets wrongly. Its digests are stable and comparable with each
+  other, but they are not what the algorithm asks for. A repair changes every digest, so it
+  waits for a minor version.
+- `http_post` has no deadline: a hoosh server that never answers holds `scan --triage`.
+- `phylax rules fetch` still takes `http://` addresses only.
+- `scan` does not check the number given to `--exit-code`, and only its lowest byte reaches the
+  shell: with 256 a scan with findings exits 0, as in 1.4.0. Now every number below the
+  smallest 64-bit one does that too. Use 1 to 255.
+- In a `.yar` rule, a `filesize` of 8 EiB or more that is written in `KB` or `MB` wraps, and
+  the comparison can be wrong. 1.4.0 does the same.
+- **Library:** a program that links `dist/phylax.cyr` and majra's full bundle has `err_name`
+  and four `PRIORITY_*` names twice, and the last definition of each wins, as with 1.4.0. New
+  names in phylax would be a breaking change.
+- `scan` and `report` follow a link to a folder that leads back to where it is. One such link
+  scans the files 41 times; with two in one folder the scan was still running after a minute.
+  1.4.0 does the same.
+- `daemon` and `watch` keep the memory of every scan, as 1.4.0 does: 200 requests for a file of
+  1 MB took the daemon from 4 MB to 202 MB. The daemon also waits without a limit for a client
+  that sends nothing.
+
 ## [1.4.0] - 2026-12-10
 
 **phylax detects the EICAR test file, has a starter rule set, and no longer reports every
@@ -1282,7 +1432,7 @@ returns a cstr, and phylax's won under last-definition-wins — inside sigil's o
 
 - **`tlsh_distance(h, h)` no longer segfaults, and its assertion is live again**
   (`tests/test_tlsh.tcyr`). This was filed against cyrius 5.10.44 in
-  `docs/development/issues/2026-05-11-tlsh-distance-segfault.md` and the test had
+  `docs/development/issues/archived/2026-05-11-tlsh-distance-segfault.md` and the test had
   been commented out ever since. It does not reproduce on 6.5.35 — the call
   returns 0 as specified — so it was a toolchain defect that the ordinary pin
   sweeps closed. Re-enabled with differing-input and null-handle cases beside it.
@@ -2131,7 +2281,7 @@ binary surface and detection behavior are unchanged from 1.1.0.
   five other TLSH assertions still run and pass. Full bisect +
   suspected root causes (cc5 register-spill, 5.10.x layout
   changes, sigil 3.x interaction) at
-  `docs/development/issues/2026-05-11-tlsh-distance-segfault.md`.
+  `docs/development/issues/archived/2026-05-11-tlsh-distance-segfault.md`.
 
 ### Carryover (not addressed in this cut)
 
@@ -2144,7 +2294,7 @@ known-issue list — picked up in the next sweep.
 - `docs/development/roadmap.md` — aarch64-chain row refresh; the
   sigil floor moved transitively past 2.9.5 to 3.1.1 in this
   cycle and the chain shape needs to be re-anchored.
-- `docs/development/issues/2026-04-30-cyrius-stdlib-issues.md` —
+- `docs/development/issues/archived/2026-04-30-cyrius-stdlib-issues.md` —
   walk the catalogue: `sys_stat` / `sys_fstat` closed in 5.10.x
   (verify and retire phylax's local x86 backfill in
   `src/syscall_x86_64_linux.cyr`), file new entries for anything
@@ -2372,7 +2522,7 @@ agnosys 1.0.4 portability sweep transitively (sigil's
   cyrius stdlib gap (was already broken in 5.7.34); not blocked
   on phylax-side fixes. Tracked alongside three other cyrius
   stdlib observations in
-  `docs/development/issues/2026-04-30-cyrius-stdlib-issues.md`.
+  `docs/development/issues/archived/2026-04-30-cyrius-stdlib-issues.md`.
   CI's "Cross-build aarch64 (best-effort)" step is now
   `continue-on-error: true` until the polyfill lands stdlib-side.
 - `cyrius test tests/phylax.tcyr` — **178 passed, 0 failed**.

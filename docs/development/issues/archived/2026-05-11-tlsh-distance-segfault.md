@@ -1,7 +1,7 @@
 # tlsh_distance(h, h) segfaults under cyrius 5.10.44 + sigil 3.1.1
 
 **Filed**: 2026-05-11 (phylax 1.1.1 sweep)
-**Status**: **RESOLVED 2026-08-23 (phylax 1.2.6 P(-1) closeout).** Does not reproduce on cyrius 6.5.35 — `tlsh_distance(h, h)` returns 0 as specified. It was a toolchain defect (filed against 5.10.44) that the ordinary pin sweeps closed; no phylax change was needed. The assertion is live again in `tests/test_tlsh.tcyr`, now joined by differing-input and null-handle cases. Kept for the record.
+**Status**: **RESOLVED 2026-08-23 (phylax 1.2.6 P(-1) closeout).** Does not reproduce on cyrius 6.5.35 — `tlsh_distance(h, h)` returns 0 as specified. It was a toolchain defect (filed against 5.10.44) that the ordinary pin sweeps closed; no phylax change was needed. The assertion is live again in `tests/test_tlsh.tcyr`, now joined by differing-input and null-handle cases. Kept for the record. Checked again at 1.4.1 on cyrius 6.7.24, x86_64 and aarch64, and archived.
 **Severity**: Functional (TLSH distance computation crashes the process); test-suite only — `tlsh_hash` itself works
 **Affects**: `src/hashing.cyr` (TLSH implementation) under cyrius 5.10.44 toolchain + sigil 3.1.1 transitive
 
@@ -75,5 +75,5 @@ Post-split (1.1.1), the crash is contained to `tests/test_tlsh.tcyr` alone, with
 ## Related
 
 - `docs/bugs/cc5-register-spill.md` — earlier cc5 register-spill bug filing; similar symptom shape.
-- `docs/development/issues/2026-04-30-cyrius-stdlib-issues.md` — toolchain-side issue catalogue; cross-link if root cause turns out to be stdlib-side.
+- `2026-04-30-cyrius-stdlib-issues.md` in this folder — toolchain-side issue catalogue; cross-link if root cause turns out to be stdlib-side.
 - CHANGELOG `[1.1.1]` Fixed section — references this file.

@@ -7,6 +7,7 @@
 # Neither half had a test.
 
 include "src/lib.cyr"
+include "tests/scratch.cyr"
 
 var Q_ROOT   = "/tmp/phylax-test-quarantine";
 var Q_STORE  = "/tmp/phylax-test-quarantine/store";
@@ -240,6 +241,8 @@ fn main() {
     test_quarantine_name_collision();
     test_quarantine_unwritable_store();
     test_quarantine_damaged_index();
+
+    assert_eq(scratch_remove(Q_ROOT), 0, "nothing stays in /tmp");
 
     return assert_summary();
 }

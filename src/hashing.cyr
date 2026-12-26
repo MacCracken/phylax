@@ -360,11 +360,13 @@ var TLSH_WINDOW_SIZE = 5;
 var TLSH_MIN_DATA_LEN = 50;
 
 # Pearson hash table (random permutation of 0..255)
-# Stored as a 256-byte raw buffer, allocated once
-var PEARSON_TABLE_PTR = 0;
+# 256 bytes of static storage, filled once. On the heap until 1.4.1, where a caller's
+# allocation scope or alloc_reset took it back.
+var _pearson_table: i64[32];
+var PEARSON_TABLE_PTR = 0;  # &_pearson_table once it is filled
 
 fn init_pearson_table() {
-    PEARSON_TABLE_PTR = alloc(256);
+    PEARSON_TABLE_PTR = &_pearson_table;
     var t = PEARSON_TABLE_PTR;
     # The exact values from the Rust source
     store8(t + 0, 1);     store8(t + 1, 87);    store8(t + 2, 49);    store8(t + 3, 12);

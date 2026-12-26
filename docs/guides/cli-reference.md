@@ -27,7 +27,7 @@ phylax scan [OPTIONS] <PATHS...>
 | `--hoosh-url <url>` | Hoosh endpoint (default: `http://localhost:8080`) |
 | `--block-size <n>` | Block size for entropy analysis |
 | `--severity-threshold <level>` | Minimum severity to trigger exit code (`info`, `low`, `medium`, `high`, `critical`) |
-| `--exit-code <n>` | Exit code when threshold is met (default: 1) |
+| `--exit-code <n>` | Exit code when threshold is met, 1 to 255 (default: 1; 0 counts as 1) |
 
 **Behavior:**
 
@@ -71,7 +71,8 @@ An archive with compressed entries has an INFO finding, so it exits 1 at the def
 threshold; `--severity-threshold low` ignores it.
 
 Findings win over an incomplete scan. Avoid `--exit-code 2`: it makes the two
-indistinguishable.
+indistinguishable. phylax does not refuse a number outside 1 to 255, and only its lowest byte
+reaches the shell: with `--exit-code 256` a scan with findings exits 0.
 
 **Examples:**
 
@@ -267,9 +268,21 @@ A file with an error is not used at all: `scan`, `report`, `watch`, `daemon` and
 phylax rules fetch <URL> [output_file]
 ```
 
-Download YARA rules from a URL and save to a local file.
+Download YARA rules from an `http://` URL and save to a local file. phylax has no TLS, so
+an `https://` URL is refused: download such a file with another tool, then run
+`rules validate`.
 
 - Default output: `rules.yar`
+- At most 64 KiB, the answer's headers included. A longer answer, or one that is shorter than
+  its `Content-Length`, is an error and nothing is saved (since 1.4.1; half a file was saved
+  before)
+- **A server that gives no `Content-Length`** ends its answer by closing the connection, and
+  phylax cannot tell that from a connection that broke. It saves what came, and says so.
+  Compare the size with the original, or use another tool
+- The new file is finished first and then takes the place of the old one, so a full disk
+  leaves the old one as it was (since 1.4.1). Exceptions, which are written in place and which
+  a full disk can cut short: a file that belongs to another user, a device or a pipe, and a
+  file in a folder where you cannot create one
 - Checks the rules after saving; exits 1 when the file has an error (it stays on disk)
 - `.yar` files only
 
@@ -279,7 +292,7 @@ Download YARA rules from a URL and save to a local file.
 phylax rules list
 phylax rules list custom.yar
 phylax rules validate rules/*.yar
-phylax rules fetch https://example.com/rules.yar custom-rules.yar
+phylax rules fetch http://rules.example/rules.yar custom-rules.yar
 ```
 
 ### phylax intel
@@ -298,7 +311,8 @@ Import STIX 2.1 JSON threat intelligence. Extracts SHA-256 hash indicators and g
 
 - Finds the SHA-256 hashes in the STIX JSON: runs of exactly 64 hex digits, each one once
 - Generates one YARA rule per hash, which matches the file that has it
-- Writes output to `phylax-intel.yar` in the current directory, replacing it
+- Writes output to `phylax-intel.yar` in the current directory, replacing it once the new one
+  is complete, as `rules fetch` does
 - Files imported before 1.3.5 are refused; import the feed again
 
 **Example:**

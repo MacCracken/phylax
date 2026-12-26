@@ -58,7 +58,9 @@ fn archive_scan_into(findings, data, data_len, rules_path, max_depth) {
 # Archive Scanning — ZIP (local file headers, stored entries only)
 # ================================================================
 
-var ZIP_SIG_LOCAL      = 0x04034B50;  # an entry
+# The first has phylax's prefix because the stdlib's sankoch declares a constant
+# ZIP_SIG_LOCAL, which cyrius does not let another module define again (ADR 0002).
+var PHYLAX_ZIP_SIG_LOCAL = 0x04034B50;  # an entry
 var ZIP_SIG_DESCRIPTOR = 0x08074B50;  # sizes written after a streamed entry
 var ZIP_SIG_CENTRAL    = 0x02014B50;  # the directory: the entries are over
 var ZIP_SIG_END        = 0x06054B50;  # an archive with no entries
@@ -84,7 +86,7 @@ fn zip_scan_entries(data, data_len, rules_path, max_depth) {
             if (offset + 4 <= data_len) { sig = read_u32_le(data, offset); }
         }
         if (sig == ZIP_SIG_CENTRAL || sig == ZIP_SIG_END) { break; }
-        if (sig != ZIP_SIG_LOCAL || offset + 30 > data_len || entry_count >= ARCHIVE_MAX_ENTRIES) {
+        if (sig != PHYLAX_ZIP_SIG_LOCAL || offset + 30 > data_len || entry_count >= ARCHIVE_MAX_ENTRIES) {
             stopped = 1;
             break;
         }

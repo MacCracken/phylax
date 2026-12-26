@@ -1,7 +1,7 @@
 # Dependency Watch
 
-Status tracking for all dependencies. Current as of **phylax 1.3.2**
-(2026-11-04, cyrius 6.7.18). The stdlib table below predates 1.2.5 in places;
+Status tracking for all dependencies. Current as of **phylax 1.4.1**
+(2026-12-24, cyrius 6.7.24). The stdlib table below predates 1.2.5 in places;
 the External Dependencies table and the Toolchain section are current.
 
 ## Cyrius Stdlib Modules (31)
@@ -62,11 +62,11 @@ alone and must be explicitly `include`d. See `thread_local` below.
 
 | Dependency | Version | Purpose | Notes |
 |-----------|---------|---------|-------|
-| `sakshi` | 2.5.10 | Structured logging | **Folded stdlib module** as of 1.2.5 — declared in `[deps] stdlib`, not a git dep. Tracks the toolchain fold (6.7.18 vendors 2.5.10). |
-| `sigil` | 3.13.15 | Cryptographic primitives | **Folded stdlib module** as of 1.2.5. SHA-256 (SHA-NI dispatch); only `sha256` consumed. 6.7.18 vendors 3.13.15 — the same version libro 2.11.3 pins as a git dep. |
-| `majra` | 2.13.0 | Pubsub/counter | **Vestigial** — staged + DCE-pruned. Latest release; = bote 3.8.11's own majra pin. |
-| `bote` | 3.8.11 | MCP tool registry/dispatch | **`dist/bote-core.cyr`** transport-free bundle; latest release. 3.8.6 refuses duplicate JSON keys; 3.8.7–3.8.11 widen inputSchema enforcement (`const`/`enum` for all types, composition, `$ref`, `pattern`, `multipleOf`) — phylax's schemas (`type`, string `enum`, `required`) are judged the same, pinned by `mcp_bote_e2e`. bote-core is 824 fns (673 at 3.8.6, 306 at 3.4.10) — compacts on x86, grows the uncompacted aarch64 binary. ⚠ **C-string API:** tool names/descriptions/handler keys are cstrs, an inputSchema is a ToolSchema object (`tool_schema_from_json`), a handler gets raw JSON text and returns a JSON cstr; its requires block names only `hashmap sys`. |
-| `libro` | 2.11.3 | Belt-and-suspenders pin | Latest release; = bote 3.8.11's transitive libro. Not referenced by phylax (DCE-pruned). Pulls patra 1.16.6. |
+| `sakshi` | 2.7.1 | Structured logging | **Folded stdlib module** as of 1.2.5 — declared in `[deps] stdlib`, not a git dep. Tracks the toolchain fold (6.7.24 vendors 2.7.1). |
+| `sigil` | 3.14.9 | Cryptographic primitives | **Folded stdlib module** as of 1.2.5. SHA-256 (SHA-NI dispatch); only `sha256` consumed. 6.7.24 vendors 3.14.9 — the same version libro 2.15.0 pins as a git dep. |
+| `majra` | 2.13.1 | Pubsub/counter | **Vestigial** — staged + DCE-pruned. Latest release; = bote 3.9.0's own majra pin. 2.13.1 repairs a double free in list and map buffers of 2.9.0–2.13.0; phylax never called that code. |
+| `bote` | 3.9.0 | MCP tool registry/dispatch | **`dist/bote-core.cyr`** transport-free bundle; latest release. 3.8.6 refuses duplicate JSON keys; 3.8.7–3.8.11 widen inputSchema enforcement (`const`/`enum` for all types, composition, `$ref`, `pattern`, `multipleOf`) — phylax's schemas (`type`, string `enum`, `required`) are judged the same, pinned by `mcp_bote_e2e`. 3.9.0 needs cyrius 6.7.21 or later. bote-core is 992 fns (824 at 3.8.11, 306 at 3.4.10) — compacts on x86, grows the uncompacted aarch64 binary. ⚠ **C-string API:** tool names/descriptions/handler keys are cstrs, an inputSchema is a ToolSchema object (`tool_schema_from_json`), a handler gets raw JSON text and returns a JSON cstr; its requires block names only `hashmap sys`. |
+| `libro` | 2.15.0 | Belt-and-suspenders pin | Latest release; = bote 3.9.0's transitive libro. Not referenced by phylax (DCE-pruned). Pulls patra 1.17.3. |
 
 ### Folded modules: why the declaration shape matters
 
@@ -123,13 +123,22 @@ blocks remain a dep-pruning candidate on their own merits.
 
 ## Toolchain
 
-- **Cyrius**: 6.7.18 (pinned in `cyrius.cyml`)
+- **Cyrius**: 6.7.24 (pinned in `cyrius.cyml`). The bundles need 6.7.21 or later.
+- **6.7.19: a caller can put every allocation in a scope of its own** (`alloc_push` /
+  `alloc_pop`), and `alloc_reset` takes the process heap back. A block that phylax builds once
+  and keeps in a global must not live there: allocate it between `_phylax_keep_begin` and
+  `_phylax_keep_end` (`src/types.cyr`), which use the freelist (`fl_allocator`, 6.7.21), or
+  use static storage. `tests/test_alloc_scope.tcyr` holds it.
+- **The stdlib can gain `const` names in any release**, and a `var` of the same name in a
+  dependency is then a compile error for the consumer: sankoch's `ZIP_SIG_LOCAL` between
+  6.7.18 and 6.7.24. `scripts/check-names.sh` finds them in CI.
 - **bayan 1.11.1 (folded at 6.7.18) types its keys** (`: cstring` / `: Str`) and the compiler
   now flags a Str passed where a cstring is declared. That exposed phylax's Str-keyed `toml_get`
   calls, which had never matched. Use the `_by_cstr` / `_by_str` forms; the legacy aliases are
-  `#deprecated`. bayan 1.11.1 also includes the stdlib `unicode` family (+7 lock files).
+  `#deprecated`. bayan 1.11.1 also included the stdlib `unicode` family; 1.11.7 (6.7.24) needs
+  one file of it, and the lock is 69 files (72 at 1.4.0).
 - **aarch64 has no DCE compaction** ("no compaction repair model yet"): the aarch64 binary carries
-  every dep's dead code (3.29 MB at 1.3.1 vs 0.91 MB x86).
+  every dep's dead code (2.51 MB at 1.4.1 vs 0.33 MB x86).
 - **⚠ DCE compaction cap, cyrius < 6.7.14 (historical since 1.3.1).** `CYRIUS_DCE=1` declines to compact past 4,096
   dead-code runs ("compaction declined … the repair registry cap") and leaves the NOPed bytes in
   the binary. phylax crossed it at 1.3.0 via bote-core 3.4.10 (4,048 → 4,105 dead fns; 866 KB →

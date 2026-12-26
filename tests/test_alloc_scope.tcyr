@@ -1,0 +1,146 @@
+# phylax inside a caller's allocation scope
+#
+# A program can send every `alloc` to an arena of its own around a call
+# (alloc_push, cyrius 6.7.19) and rewind the arena after it. What phylax builds once
+# and keeps -- the rule engine, the TLSH table, its name and version -- must not live
+# in that arena, or the next scan reads whatever was written over it.
+#
+# ⚠ Each group makes the FIRST use of what it checks inside a scope, so the groups are
+# in this order for a reason and nothing may touch phylax before them.
+
+include "src/lib.cyr"
+
+var SCOPE_BYTES = 8388608;  # 8 MB, more than the engine takes
+var G_SCOPE = 0;
+
+# The EICAR test file, in two halves so that this source does not contain it.
+fn put_eicar(buf) {
+    memcpy(buf, "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR", 33);
+    memcpy(buf + 33, "-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*", 35);
+    return 68;
+}
+
+# Take back everything the scope served and write over it.
+fn rewind_and_overwrite() {
+    reset_via(G_SCOPE);
+    var again = alloc_via(G_SCOPE, SCOPE_BYTES - 64);
+    assert(again != 0, "the scope's memory is handed out again");
+    if (again != 0) { memset(again, 0x5A, SCOPE_BYTES - 64); }
+    reset_via(G_SCOPE);
+    return 0;
+}
+
+# How many built-in rules match EICAR, and whether the one is phylax's EICAR rule.
+fn eicar_hits() {
+    var sample[72];
+    var hits = yara_engine_scan(get_yara_engine(), &sample, put_eicar(&sample));
+    if (vec_len(hits) != 1) { return vec_len(hits) - 100; }
+    if (str_eq(load64(vec_get(hits, 0)), str_from("EicarTestFile")) == 0) { return 0 - 1; }
+    return 1;
+}
+
+# Copy the TLSH digest of a fixed 256-byte sample to `out` (136 bytes). Its length, or 0.
+fn tlsh_sample(out) {
+    var sample[256];
+    for (var i = 0; i < 256; i = i + 1) { store8(&sample + i, (i * 37 + 13) & 255); }
+    var h = tlsh_hash(&sample, 256);
+    if (h == 0) { return 0; }
+    memcpy(out, str_data(load64(h)), str_len(load64(h)));
+    return str_len(load64(h));
+}
+
+# A rule without strings whose condition asks about them. It never matches: there is
+# nothing for "any of them" to find.
+fn engine_without_strings() {
+    var r = yara_rule_new(str_from("NoStrings"));
+    store64(r + 40, YARA_COND_EXPRESSION);
+    store64(r + 48, cond_expr_any_of());
+    var e = yara_engine_new();
+    yara_engine_add_rule(e, r);
+    return e;
+}
+
+fn no_strings_hits() {
+    var sample[72];
+    return vec_len(yara_engine_scan(engine_without_strings(), &sample, put_eicar(&sample)));
+}
+
+# phylax's version and name, against the repository's VERSION file.
+fn identity_holds() {
+    var want[32];
+    var n = file_read_all("VERSION", &want, 32);
+    while (n > 0 && load8(&want + n - 1) <= 32) { n = n - 1; }
+    if (n <= 0) { return 0 - 1; }
+    if (str_eq(VERSION, str_from_buf(&want, n)) == 0) { return 0; }
+    return str_eq(AGENT_NAME, str_from("phylax"));
+}
+
+var G_DIGEST: i64[17];  # 136 bytes, the caller's own memory
+
+fn test_first_use_in_a_scope() {
+    test_group("first_use_in_a_scope");
+    assert_eq(alloc_push(G_SCOPE), 0, "a scope opens");
+    phylax_init();
+    assert_eq(no_strings_hits(), 0, "a rule without strings has none to find");
+    assert_eq(eicar_hits(), 1, "EICAR matches, alone");
+    assert_eq(tlsh_sample(&G_DIGEST), 136, "a TLSH digest is 136 characters");
+    assert_eq(identity_holds(), 1, "the version and the name");
+    assert(alloc_scope_used() > 0, "the scope served what the scan itself allocated");
+    assert_eq(alloc_pop(), 0, "the scope that closes is the caller's");
+    assert_eq(alloc_pop(), 0 - 1, "and phylax left none open");
+    return 0;
+}
+
+fn check_again() {
+    assert_eq(identity_holds(), 1, "the version and the name are still right");
+    var digest[136];
+    assert_eq(tlsh_sample(&digest), 136, "a TLSH digest is still 136 characters");
+    assert_eq(memeq(&digest, &G_DIGEST, 136), 1, "and the same ones");
+    assert_eq(no_strings_hits(), 0, "a rule without strings still has none to find");
+    assert_eq(eicar_hits(), 1, "EICAR still matches, alone");
+    return 0;
+}
+
+fn test_scope_rewound() {
+    test_group("scope_rewound");
+    rewind_and_overwrite();
+    check_again();
+    return 0;
+}
+
+# Sixteen scopes are the most there can be. phylax gets none of its own then and must
+# not close one of the caller's.
+fn test_every_scope_taken() {
+    test_group("every_scope_taken");
+    var open = 0;
+    while (open < 32 && alloc_push(G_SCOPE) == 0) { open = open + 1; }
+    assert_eq(open, 16, "sixteen scopes open");
+    phylax_init();
+    var closed = 0;
+    while (closed < 32 && alloc_pop() == 0) { closed = closed + 1; }
+    assert_eq(closed, 16, "and all sixteen are still there to close");
+    phylax_init();
+    return 0;
+}
+
+# alloc_reset takes back the process heap itself.
+fn test_heap_reset() {
+    test_group("heap_reset");
+    alloc_reset();
+    var over = alloc(1048576);
+    memset(over, 0x5A, 1048576);
+    check_again();
+    return 0;
+}
+
+fn main() {
+    G_SCOPE = arena_allocator(SCOPE_BYTES);
+    test_first_use_in_a_scope();
+    test_scope_rewound();
+    test_every_scope_taken();
+    test_heap_reset();
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

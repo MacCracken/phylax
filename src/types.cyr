@@ -9,7 +9,7 @@
 var VERSION = 0;
 
 fn _init_version() {
-    VERSION = str_from("1.4.0");
+    VERSION = str_from("1.4.1");
 }
 
 # ================================================================
@@ -623,7 +623,29 @@ fn err_name(code) {
 
 fn phylax_init() {
     alloc_init();
+    var kept = _phylax_keep_begin();
     _init_version();
     AGENT_NAME = str_from("phylax");
+    _phylax_keep_end(kept);
     init_pearson_table();
+}
+
+# What phylax builds once and keeps for the life of the process is allocated between
+# _phylax_keep_begin() and _phylax_keep_end(). A caller can have every `alloc` sent to an
+# arena of its own (alloc_push, cyrius 6.7.19) and rewind it after the call; until 1.4.1
+# the rule engine, the version and the TLSH table went with it, and the next scan read
+# whatever had been written over them. fl_allocator()'s blocks outlive every scope and
+# alloc_reset as well.
+#
+# A push is refused once a thread has started, when no scope is in force either, and
+# inside sixteen nested ones, where the blocks still go to the innermost. Nothing is
+# pushed then, so nothing may be popped: _phylax_keep_end takes what
+# _phylax_keep_begin returned.
+fn _phylax_keep_begin() {
+    return alloc_push(fl_allocator());
+}
+
+fn _phylax_keep_end(kept) {
+    if (kept == 0) { alloc_pop(); }
+    return 0;
 }

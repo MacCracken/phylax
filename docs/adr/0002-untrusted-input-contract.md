@@ -1,7 +1,7 @@
 # ADR 0002 — The untrusted-input contract for the detection surface
 
 - **Status**: Accepted
-- **Date**: 2026-08-23 (amended 2026-11-04, 1.3.0 — rule 3)
+- **Date**: 2026-08-23 (amended 2026-11-04, 1.3.0, and 2026-12-24, 1.4.1 — rules 2 and 3)
 - **Context**: the 1.2.6 P(-1) closeout audit — a hostile-input sweep of every
   public entry point, plus a guard-page fuzz of the structured parsers
 
@@ -69,6 +69,7 @@ caller has to learn a new convention:
 | `ssdeep_compare`, `tlsh_distance` | `-1` |
 | `parse_pe`, `parse_elf` | `0` |
 | `zip_scan_entries`, `tar_scan_entries`, `gzip_scan` | empty vec |
+| `yara_engine_scan` | empty vec |
 
 **2. Every bounds test on a file-derived offset goes through `in_bounds`.**
 
@@ -86,6 +87,10 @@ fn in_bounds(off, need, data_len) {
 `need > data_len - off` is deliberate in place of `off + need > data_len`: once
 `off` is known to sit in `[0, data_len]` the subtraction cannot overflow, while
 the addition can wrap for a large `need`.
+
+*Amended at 1.4.1 — a number from a rule file counts as file-derived.* The `at_offset`
+of a TOML rule was checked by its sum with the pattern's length, and an offset near
+`i64::MAX` passed.
 
 **3. Phylax does not define bare names that a dependency also defines.**
 
@@ -112,8 +117,10 @@ are gone. Two consequences follow:
   `sys_*` wrappers rather than `syscall(N, …)`. `tests/test_platform.tcyr`
   asserts this target's values live, and is run under `cyrius test --aarch64`.
 - **Check the rule mechanically.** At 1.3.0 all 535 phylax top-level names
-  were scanned against every file in the toolchain's `lib/`. That is the check
-  to repeat at each pin bump; it is not yet a CI gate (roadmap → CI gate gaps).
+  were scanned against every file in the toolchain's `lib/`, by hand. Since 1.4.1
+  `scripts/check-names.sh` does it in CI, for the pinned toolchain and the vendored
+  dependencies. Between the two, the stdlib's sankoch turned `ZIP_SIG_LOCAL` into a
+  `const`, and phylax had a `var` of that name.
 
 ## Consequences
 

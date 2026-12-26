@@ -550,7 +550,11 @@ struct YaraRule {
 var G_YARA_NO_STRINGS = 0;
 
 fn yara_rule_new(name) {
-    if (G_YARA_NO_STRINGS == 0) { G_YARA_NO_STRINGS = vec_new(); }
+    if (G_YARA_NO_STRINGS == 0) {
+        var kept = _phylax_keep_begin();
+        G_YARA_NO_STRINGS = vec_new();
+        _phylax_keep_end(kept);
+    }
     var r = alloc(80);
     store64(r, name);
     store64(r + 8, str_from(""));
@@ -587,6 +591,9 @@ fn yara_rule_matches_digest(rule, data, data_len, pe_info, elf_info, digest) {
 # The same with the rule's patterns already searched for: `found` holds one i64 per
 # pattern, the offset of its first match or -1 (see yara_engine_find). 0 = search here.
 fn yara_rule_matches_found(rule, data, data_len, pe_info, elf_info, digest, found) {
+    # A length without a buffer matches nothing (ADR 0002, rule 1).
+    if (data == 0 && data_len > 0) { return 0; }
+
     # Check constraints first
     var c = load64(rule + 64);
     if (load64(c) > 0) {
@@ -615,24 +622,13 @@ fn yara_rule_matches_found(rule, data, data_len, pe_info, elf_info, digest, foun
     # Build match info — which patterns matched
     var match_info = vec_new();
     var total_matched = 0;
+    var only_at = load64(c + 16);
     for (var i = 0; i < npats; i = i + 1) {
         var pat = vec_get(load64(rule + 32), i);
         var matched = 0;
 
-        if (load64(c + 16) >= 0) {
-            # Pattern must match at specific offset
-            if (load64(c + 16) + load64(pat + 24) <= data_len) {
-                if (load64(pat + 16) != 0) {
-                    var m = 1;
-                    for (var j = 0; j < load64(pat + 24); j = j + 1) {
-                        if (load8(data + load64(c + 16) + j) != load8(load64(pat + 16) + j)) {
-                            m = 0;
-                            j = load64(pat + 24);  # break
-                        }
-                    }
-                    matched = m;
-                }
-            }
+        if (only_at >= 0) {
+            matched = _yara_pattern_is_at(pat, data, data_len, only_at);
         } elif (found != 0) {
             if (load64(found + i * 8) >= 0) { matched = 1; }
         } else {
@@ -807,6 +803,15 @@ fn yara_pattern_matches_at(pat, data, data_len, at) {
     return 1;
 }
 
+# 1 when `pat` matches at `at`, the at_offset of a rule: any number a rule file can hold,
+# so in_bounds comes first (ADR 0002, rule 2). Until 1.4.1 the sum of offset and length was
+# compared, which wraps for an offset near the largest i64.
+fn _yara_pattern_is_at(pat, data, data_len, at) {
+    if (load64(pat + 16) == 0 || load64(pat + 24) == 0) { return 0; }
+    if (in_bounds(at, load64(pat + 24), data_len) == 0) { return 0; }
+    return yara_pattern_matches_at(pat, data, data_len, at);
+}
+
 # Search `data` for every numbered pattern of `engine` in one pass. Returns the offset
 # of each one's first match, or -1, as an array of i64 by pattern number; 0 when the
 # engine has none.
@@ -887,10 +892,16 @@ fn yara_engine_scan(engine, data, data_len) {
             var finding = yara_finding_new(rule);
 
             # Collect match offsets for the first matching pattern
+            var only_at = load64(load64(rule + 64) + 16);
             for (var j = 0; j < npats; j = j + 1) {
                 var pat = vec_get(load64(rule + 32), j);
                 var matched = 0;
-                if (here != 0) {
+                if (only_at >= 0) {
+                    if (_yara_pattern_is_at(pat, data, data_len, only_at) == 1) {
+                        vec_push(load64(finding + 32), only_at);
+                        j = npats;  # break
+                    }
+                } elif (here != 0) {
                     if (load64(here + j * 8) >= 0) { matched = 1; }
                 } else {
                     matched = yara_pattern_matches(pat, data, data_len);

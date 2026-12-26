@@ -270,9 +270,15 @@ fn parse_program_headers(data, data_len, elf, ph_offset, ph_entry_size, ph_num) 
     var is64 = load64(elf) == ELF_CLASS_64;
     var le = load64(elf + 8) == ELF_DATA_LSB;
 
+    # What is read of each header. The file states the size of an entry too, and may
+    # state less than that.
+    var need = 32;
+    if (is64) { need = 56; }
+    if (ph_entry_size > need) { need = ph_entry_size; }
+
     for (var i = 0; i < ph_num; i = i + 1) {
         var off = ph_offset + i * ph_entry_size;
-        if (in_bounds(off, ph_entry_size, data_len) == 0) { return 0; }
+        if (in_bounds(off, need, data_len) == 0) { return 0; }
 
         var seg = elf_segment_new();
         store64(seg, elf_read_u32(data, off, le));
@@ -295,7 +301,10 @@ fn parse_program_headers(data, data_len, elf, ph_offset, ph_entry_size, ph_num) 
 
         # Extract interpreter string from PT_INTERP segment
         if (load64(seg) == ELF_PT_INTERP) {
-            if (load64(seg + 24) + load64(seg + 32) <= data_len) {
+            # Offset and size are u64s from the file. Their sum was compared with data_len
+            # until 1.4.1, which an offset that is negative as an i64 passed: the path was
+            # then read from below the file's memory, and the scan died of it.
+            if (in_bounds(load64(seg + 24), load64(seg + 32), data_len) == 1) {
                 if (load64(seg + 32) > 0) {
                     var interp_len = load64(seg + 32);
                     if (interp_len > 256) { interp_len = 256; }
@@ -339,12 +348,17 @@ fn parse_elf_sections(data, data_len, elf, sh_offset, sh_entry_size, sh_num, shs
     var is64 = load64(elf) == ELF_CLASS_64;
     var le = load64(elf + 8) == ELF_DATA_LSB;
 
+    # What is read of each header; the entry size the file states may be less.
+    var need = 40;
+    if (is64) { need = 64; }
+    if (sh_entry_size > need) { need = sh_entry_size; }
+
     # First, find the section header string table offset
     var shstrtab_offset = 0;
     if (shstrndx > 0) {
         if (shstrndx < sh_num) {
             var strtab_hdr = sh_offset + shstrndx * sh_entry_size;
-            if (in_bounds(strtab_hdr, sh_entry_size, data_len) == 1) {
+            if (in_bounds(strtab_hdr, need, data_len) == 1) {
                 if (is64) {
                     shstrtab_offset = elf_read_u64(data, strtab_hdr + 24, le);
                 } else {
@@ -359,7 +373,7 @@ fn parse_elf_sections(data, data_len, elf, sh_offset, sh_entry_size, sh_num, shs
 
     for (var i = 0; i < limit; i = i + 1) {
         var off = sh_offset + i * sh_entry_size;
-        if (in_bounds(off, sh_entry_size, data_len) == 0) { return 0; }
+        if (in_bounds(off, need, data_len) == 0) { return 0; }
 
         var sec = elf_section_new();
         var name_idx = elf_read_u32(data, off, le);

@@ -26,8 +26,11 @@ jobs:
         run: |
           CYRIUS_VERSION="${CYRIUS_VERSION:-$(grep -oP '(?<=^cyrius = ")[^"]+' cyrius.cyml)}"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          # Download, then run. In `curl … | sh` a failed download is an empty script, which
+          # succeeds, and the next step finds no `cyrius`.
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
           echo "CYRIUS_HOME=$HOME/.cyrius" >> "$GITHUB_ENV"
 
@@ -74,6 +77,13 @@ jobs:
             echo "::warning::cyrius.lock not committed — skipping hash verification"
           fi
 
+      - name: Check names against the library and the dependencies
+        # ADR 0002, rule 3. The library of the pinned cyrius is read whole, because a
+        # consumer may use modules phylax does not: phylax 1.4.0's ZIP_SIG_LOCAL is a
+        # `const` of the stdlib's sankoch in cyrius 6.7.24, and a program with both no
+        # longer compiled.
+        run: sh scripts/check-names.sh
+
       - name: Format check
         # ⚠ cyrius 6.5.28 changed BOTH halves of what this step used to rely on.
         # `cyrius fmt <file>` now REWRITES THE FILE IN PLACE, and stdout carries
@@ -88,7 +98,7 @@ jobs:
         # names the first differing file:line itself, so no diff is needed.
         run: |
           fail=0
-          for f in src/*.cyr tests/*.tcyr tests/*.bcyr tests/*.fcyr; do
+          for f in src/*.cyr tests/*.cyr tests/*.tcyr tests/*.bcyr tests/*.fcyr; do
             [ -f "$f" ] || continue
             cyrius fmt --check "$f" || fail=1
           done
@@ -102,7 +112,7 @@ jobs:
         # warnings are addressed.
         continue-on-error: true
         run: |
-          for f in src/*.cyr tests/*.tcyr tests/*.bcyr tests/*.fcyr; do
+          for f in src/*.cyr tests/*.cyr tests/*.tcyr tests/*.bcyr tests/*.fcyr; do
             [ -f "$f" ] || continue
             cyrius lint "$f"
           done

@@ -14,6 +14,7 @@
 # Every assertion below is checked against the pre-fix tree on aarch64.
 
 include "src/lib.cyr"
+include "tests/scratch.cyr"
 
 var PT_DIR = "/tmp/phylax-test-platform";
 
@@ -106,6 +107,8 @@ fn main() {
     test_platform_constants();
     test_inotify_live();
     test_symlink_refused();
+
+    assert_eq(scratch_remove(PT_DIR), 0, "nothing stays in /tmp");
 
     return assert_summary();
 }

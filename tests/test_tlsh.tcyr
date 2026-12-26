@@ -4,7 +4,7 @@
 # cyrius 5.10.44 + sigil 3.1.1 and the assertion was disabled for it. It does
 # not reproduce on cyrius 6.5.35 — the call returns 0 as specified — so the
 # assertion is live again, with differing-input and malformed-input cases
-# added alongside it. See docs/development/issues/2026-05-11-tlsh-distance-segfault.md.
+# added alongside it. See docs/development/issues/archived/2026-05-11-tlsh-distance-segfault.md.
 
 include "src/lib.cyr"
 

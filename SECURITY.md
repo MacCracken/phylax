@@ -23,25 +23,25 @@ Phylax is a threat detection engine that processes untrusted binary data. Securi
 
 | Area | Risk | Mitigation |
 |------|------|-----------|
-| YARA regex patterns | ReDoS from malicious rule files | Pattern matching with bounded iteration |
-| File scanning | Path traversal, symlink following | Canonical path resolution, size limits |
+| YARA rule files | Rules that never end, or mean something else | No regular expressions; conditions of limited size; a file with an error is refused whole |
+| File scanning | Symlink following, very large files | Links to files over 64 KB are not followed; `max_file_size`. A path is opened with the rights of the process. Folders with links that lead back are not caught yet |
 | PE/ELF parsing | Integer overflow, out-of-bounds | Bounds-checked `load8/16/32/64` with offset validation |
 | String extraction | Memory from large files | `max_file_size` pre-check |
 | Entropy analysis | Memory exhaustion on large files | `max_file_size` config (default 50 MB) |
 | Magic bytes detection | Buffer overread on truncated files | Bounds-checked buffer access |
-| Hoosh HTTP client | Timeout, response injection | Synchronous HTTP with JSON parsing fallback |
-| Daimon HTTP client | SSRF, URL injection | Localhost-only default, agent_id validation |
-| Quarantine index | Corruption, silent write failure | Warning on save errors, JSON roundtrip |
-| Watch mode | Event flood, memory leak | Debounce via inotify |
+| Hoosh HTTP client | A server that never answers, response injection | No deadline yet; JSON parsing with fallback, confidence bounds |
+| Daimon HTTP client | SSRF, URL injection | agent_id validation; the URL is the caller's |
+| Quarantine index | Corruption, lost records | Changed under a lock and replaced atomically; a damaged index is refused |
+| Watch mode, daemon | Event flood, memory | None yet: each event or request is a scan, and its memory is kept |
 
 ## Security Practices
 
 - No `unsafe` code — Cyrius provides direct memory access with explicit bounds checking
 - CI runs `cyrius lint` (static analysis)
 - CI runs `cyrius vet` (include verification)
-- CI runs `cyrius deny` (policy enforcement)
-- Fuzz targets test YARA parsing and binary analysis with random input
-- All file I/O respects `max_file_size` bounds
+- `cyrius deny` (policy enforcement) is part of the cleanliness check before a release, not of CI
+- `cyrius fuzz` runs file detection, the PE and ELF parsers, the built-in rules and string extraction
+- Scan targets respect `max_file_size`; the files phylax loads for itself are limited to 200 MB in all
 - Pattern matching uses bounded iteration (4096 max match offsets)
 - PE section count capped to 96, ELF to 1024, symbols to 4096
 - Path traversal rejection on quarantine IDs and agent IDs

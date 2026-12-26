@@ -100,6 +100,97 @@ fn test_yara_toml_rules() {
 }
 
 # ----------------------------------------------------------------
+# at_offset: the pattern counts at this one place only. Until 1.4.1 an offset near the
+# largest i64 passed the check of its bounds, and the scan read far outside the data.
+# ----------------------------------------------------------------
+
+# An engine with one TOML rule: `condition`, `at_offset`, and a string pattern for `value`.
+# `more` is further TOML for that pattern, or further patterns.
+fn at_engine(condition, at, value, more) {
+    var toml = str_cat(str_from("[[rule]]\nname = \"r\"\ncondition = \""), str_from(condition));
+    toml = str_cat(str_cat(toml, str_from("\"\nat_offset = ")), str_from(at));
+    toml = str_cat(str_cat(toml, str_from("\n\n[[rule.patterns]]\nvalue = \"")), str_from(value));
+    toml = str_cat(str_cat(toml, str_from("\"\n")), str_from(more));
+    var eng = yara_engine_new();
+    yara_engine_load_rules_toml(eng, toml);
+    return eng;
+}
+
+# Its findings in the first 14 of these bytes. The two after them are there to be read by
+# a check that is off by one.
+fn at_scan(eng) { return yara_engine_scan(eng, "xxhello12345xxxx", 14); }
+
+fn at_hits(at, value) { return vec_len(at_scan(at_engine("any", at, value, ""))); }
+
+# What a rule reports as the places of its match, or 0 - 1 unless there is exactly one.
+fn at_place(eng) {
+    var f = at_scan(eng);
+    if (vec_len(f) != 1) { return 0 - 1; }
+    var places = load64(vec_get(f, 0) + 32);
+    if (vec_len(places) != 1) { return 0 - 1; }
+    return vec_get(places, 0);
+}
+
+fn test_yara_at_offset() {
+    test_group("yara_at_offset");
+    assert_eq(at_hits("2", "hello12345"), 1, "at its offset");
+    assert_eq(at_hits("1", "hello12345"), 0, "one byte before it");
+    assert_eq(at_hits("3", "hello12345"), 0, "one byte after it");
+    assert_eq(at_hits("0", "xxhello"), 1, "the first byte of the data");
+    assert_eq(at_hits("0", "hello12345"), 0, "0 is an offset, not 'anywhere'");
+    assert_eq(at_hits("12", "xx"), 1, "the last bytes of the data");
+    assert_eq(at_hits("13", "xx"), 0, "one byte past the end");
+    assert_eq(at_hits("14", "x"), 0, "right behind the end");
+    assert_eq(at_hits("100", "x"), 0, "far behind the end");
+    assert_eq(at_hits("9223372036854775800", "hello12345"), 0, "offset + length wraps (was a crash)");
+    assert_eq(at_hits("9223372036854775807", "hello12345"), 0, "the largest i64 (was a crash)");
+    assert_eq(at_hits("9223372036854775808", "hello12345"), 0, "2^63 is not 'anywhere'");
+    assert_eq(at_hits("18446744073709551618", "hello12345"), 0, "2^64 + 2 is not 2");
+    assert_eq(at_place(at_engine("any", "-1", "hello12345", "")), 2, "-1 is: anywhere");
+
+    assert_eq(vec_len(at_scan(at_engine("any", "2", "HELLO", ""))), 0, "another case is another text");
+    assert_eq(vec_len(at_scan(at_engine("any", "2", "HELLO", "nocase = 1\n"))), 1, "unless nocase is set");
+    assert_eq(vec_len(at_scan(at_engine("any", "3", "HELLO", "nocase = 1\n"))), 0, "and nocase keeps to the offset");
+
+    # Two patterns, both in the data, one of them at the offset.
+    var second = "\n[[rule.patterns]]\nvalue = \"345xx\"\n";
+    assert_eq(vec_len(at_scan(at_engine("all", "2", "hello", second))), 0, "all: one of two is not enough");
+    assert_eq(at_place(at_engine("any", "2", "hello", second)), 2, "the finding names the offset");
+    assert_eq(at_place(at_engine("any", "9", "hello", second)), 9, "not a place where another pattern is");
+    assert_eq(at_place(at_engine("any", "12", "x", "")), 12, "nor the other places of the same one");
+    assert_eq(at_place(at_engine("any", "0", "x", "")), 0, "also for the first byte");
+    var shorter = "\n[[rule.patterns]]\nvalue = \"hel\"\n";
+    assert_eq(at_place(at_engine("any", "2", "hello", shorter)), 2, "once, with two patterns there");
+
+    # `not $a`, which only a program can combine with an offset: the rule fires, and no
+    # pattern has a place.
+    var eng = at_engine("any", "3", "hello", "");
+    var rule = vec_get(load64(eng), 0);
+    store64(rule + 40, YARA_COND_EXPRESSION);
+    store64(rule + 48, cond_expr_not(cond_expr_pat(0)));
+    var f = at_scan(eng);
+    assert_eq(vec_len(f), 1, "not at its offset: the rule fires");
+    if (vec_len(f) == 1) { assert_eq(vec_len(load64(vec_get(f, 0) + 32)), 0, "and names no place"); }
+    return 0;
+}
+
+# A rule built by a program, not read from a file: `pat` at offset 0.
+fn at_start(pat) {
+    var rule = yara_rule_new(str_from("r"));
+    store64(load64(rule + 64) + 16, 0);
+    vec_push(load64(rule + 32), pat);
+    return yara_rule_matches(rule, "xx", 2, 0, 0);
+}
+
+fn test_yara_at_offset_without_bytes() {
+    test_group("yara_at_offset_without_bytes");
+    assert_eq(at_start(yara_pattern_from_bytes(str_from("$"), "xx", 2)), 1, "a pattern of two bytes");
+    assert_eq(at_start(yara_pattern_from_bytes(str_from("$"), "xx", 0)), 0, "of none: no match, as without at_offset");
+    assert_eq(at_start(yara_pattern_from_bytes(str_from("$"), 0, 2)), 0, "a length without bytes");
+    return 0;
+}
+
+# ----------------------------------------------------------------
 # Native .yar parsing. Until 1.3.3 the lexer cut every token with
 # str_substr(src, start, LENGTH) — but the stdlib's str_substr takes an END
 # index (and always has, since cyrius 5.4.x). So any token not at offset 0 came
@@ -387,6 +478,8 @@ fn main() {
     test_yara();
     test_yara_engine();
     test_yara_toml_rules();
+    test_yara_at_offset();
+    test_yara_at_offset_without_bytes();
     test_yara_native_rules();
     test_yar_syntax_errors();
     test_yar_unsupported();

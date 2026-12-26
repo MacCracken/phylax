@@ -71,6 +71,27 @@ fn test_null_inputs_analyze() {
     assert_eq(vec_len(yara_engine_scan(get_yara_engine(), 0, 256)), 0, "yara_engine_scan(null) = empty");
 }
 
+# A rule may read the data itself, not only search it: EICAR's looks at what follows the
+# test string, in files of 68 to 128 bytes. Until 1.4.1 a null buffer of such a length
+# ended the process, and the assertion above, with its 256, did not see it.
+fn test_null_inputs_rules() {
+    test_group("null_inputs_rules");
+    var found = 0;
+    for (var len = 0; len < 300; len = len + 1) {
+        found = found + vec_len(yara_engine_scan(get_yara_engine(), 0, len));
+    }
+    assert_eq(found, 0, "the built-in rules, for every length up to 299");
+
+    var at = yara_rule_new(str_from("at"));
+    store64(load64(at + 64) + 16, 2);
+    vec_push(load64(at + 32), yara_pattern_from_string(str_from("$"), str_from("x")));
+    assert_eq(yara_rule_matches(at, 0, 256, 0, 0), 0, "a rule with at_offset");
+
+    var small = vec_get(yara_parse_rules(str_from("rule R { condition: filesize < 10 }")), 0);
+    assert_eq(yara_rule_matches(small, 0, 5, 0, 0), 0, "a length without a buffer matches nothing");
+    assert_eq(yara_rule_matches(small, 0, 0, 0, 0), 1, "an empty file needs no buffer");
+}
+
 fn test_null_inputs_strings_utils() {
     test_group("null_inputs_strings_utils");
 
@@ -180,6 +201,274 @@ fn test_truncated_headers() {
     assert(1 == 1, "all-0xFF bodies behind valid magic do not crash");
 }
 
+# ----------------------------------------------------------------
+# Reads at the very end of a file, and below its start
+# ----------------------------------------------------------------
+#
+# HOSTILE_LEN bytes of "file" in the middle of a block of 'B's. A parser that stays
+# inside the file never sees a 'B'.
+
+var HOSTILE_LEN = 2048;
+
+fn hostile_file() {
+    var block = alloc(HOSTILE_LEN + 1024);
+    memset(block, 0x42, HOSTILE_LEN + 1024);
+    var d = block + 512;
+    memset(d, 0, HOSTILE_LEN);
+    return d;
+}
+
+# A PE32+ file with one section that maps RVA 0x1000 + n to offset n, whose last 40 bytes
+# are 'A's with no NUL behind them. `dir` is the data directory to fill in, `at` its RVA
+# and `size` its size.
+fn hostile_pe(dir, at, size) {
+    var d = hostile_file();
+    store16(d, 0x5A4D);
+    store32(d + 0x3C, 0x80);
+    store32(d + 0x80, 0x4550);
+    store16(d + 0x84, 0x8664);
+    store16(d + 0x86, 1);
+    store16(d + 0x94, 0xF0);
+    store16(d + 0x98, 0x20B);
+    store32(d + 0x98 + 112 + dir * 8, at);
+    store32(d + 0x98 + 116 + dir * 8, size);
+    var sec = d + 0x98 + 0xF0;
+    memcpy(sec, ".data", 5);
+    store32(sec + 8, HOSTILE_LEN);
+    store32(sec + 12, 0x1000);
+    store32(sec + 16, HOSTILE_LEN);
+    memset(d + HOSTILE_LEN - 40, 0x41, 40);
+    return d;
+}
+
+# `name` (a Str) is the 40 'A's the file ends with.
+fn is_the_last_name(name) {
+    if (str_len(name) != 40) { return 0; }
+    for (var i = 0; i < 40; i = i + 1) {
+        if (load8(str_data(name) + i) != 0x41) { return 0; }
+    }
+    return 1;
+}
+
+fn test_pe_names_at_the_end() {
+    test_group("pe_names_at_the_end");
+    var last = 0x1000 + HOSTILE_LEN - 40;
+
+    # The name of an imported DLL
+    var d = hostile_pe(PE_DIR_IMPORT, 0x1400, 40);
+    store32(d + 0x400 + 12, last);
+    var imports = load64(parse_pe(d, HOSTILE_LEN) + 64);
+    assert_eq(vec_len(imports), 1, "one DLL");
+    assert_eq(is_the_last_name(load64(vec_get(imports, 0))), 1, "a DLL name stops at the end of the file");
+
+    # The name of an imported function, two bytes behind its hint
+    d = hostile_pe(PE_DIR_IMPORT, 0x1400, 40);
+    store32(d + 0x400, 0x1600);
+    store32(d + 0x400 + 12, 0x1700);
+    memcpy(d + 0x700, "k32", 3);
+    store64(d + 0x600, last - 2);
+    var funcs = load64(parse_pe(d, HOSTILE_LEN) + 72);
+    assert_eq(vec_len(funcs), 1, "one function");
+    assert_eq(is_the_last_name(load64(vec_get(funcs, 0) + 8)), 1, "a function name stops at the end of the file");
+
+    # An exported name
+    d = hostile_pe(PE_DIR_EXPORT, 0x1400, 40);
+    store32(d + 0x400 + 24, 1);
+    store32(d + 0x400 + 32, 0x1500);
+    store32(d + 0x500, last);
+    var exports = load64(parse_pe(d, HOSTILE_LEN) + 80);
+    assert_eq(vec_len(exports), 1, "one export");
+    assert_eq(is_the_last_name(vec_get(exports, 0)), 1, "an exported name stops at the end of the file");
+
+    # The path of the debug information
+    d = hostile_pe(PE_DIR_DEBUG, 0x1400, 28);
+    store32(d + 0x400 + 12, PE_DEBUG_TYPE_CODEVIEW);
+    store32(d + 0x400 + 24, HOSTILE_LEN - 64);
+    store32(d + HOSTILE_LEN - 64, PE_CODEVIEW_RSDS);
+    var pdb = load64(parse_pe(d, HOSTILE_LEN) + 96);
+    assert(pdb != 0, "a PDB path");
+    assert_eq(is_the_last_name(pdb), 1, "the PDB path stops at the end of the file");
+
+    # A name that does end inside the file is read to its NUL, as before
+    d = hostile_pe(PE_DIR_IMPORT, 0x1400, 40);
+    store32(d + 0x400 + 12, 0x1700);
+    memcpy(d + 0x700, "kernel32.dll", 12);
+    imports = load64(parse_pe(d, HOSTILE_LEN) + 64);
+    assert(str_eq(load64(vec_get(imports, 0)), str_from("kernel32.dll")), "a DLL name inside the file");
+}
+
+fn test_pe_numbers_at_the_end() {
+    test_group("pe_numbers_at_the_end");
+
+    # The address of a TLS callback is 8 bytes in a PE32+ file. Four zero bytes are left.
+    var d = hostile_pe(PE_DIR_TLS, 0x1400, 40);
+    memset(d + HOSTILE_LEN - 40, 0, 40);
+    store64(d + 0x400 + 24, 0x1000 + HOSTILE_LEN - 4);
+    assert_eq(load64(parse_pe(d, HOSTILE_LEN) + 88), 0, "half a callback address is none");
+    store64(d + 0x400 + 24, 0x1000 + HOSTILE_LEN - 8);
+    store64(d + HOSTILE_LEN - 8, 0x1200);
+    assert_eq(load64(parse_pe(d, HOSTILE_LEN) + 88), 1, "a whole one at the end of the file counts");
+
+    # And 4 bytes in a PE32 file, whose data directories start 16 bytes earlier.
+    d = hostile_pe(PE_DIR_TLS, 0, 0);
+    store16(d + 0x98, 0x10B);
+    store32(d + 0x98 + 96 + PE_DIR_TLS * 8, 0x1400);
+    memset(d + HOSTILE_LEN - 40, 0, 40);
+    store32(d + 0x400 + 12, 0x1000 + HOSTILE_LEN - 3);
+    assert_eq(load64(parse_pe(d, HOSTILE_LEN) + 88), 0, "three bytes of a PE32 callback address are none");
+    store32(d + 0x400 + 12, 0x1000 + HOSTILE_LEN - 4);
+    store32(d + HOSTILE_LEN - 4, 0x1200);
+    assert_eq(load64(parse_pe(d, HOSTILE_LEN) + 88), 1, "four of them at the end of the file count");
+
+    # The image base: 8 bytes at 24 in a PE32+ optional header, 4 at 28 in a PE32 one.
+    d = hostile_file();
+    store16(d, 0x5A4D);
+    store32(d + 0x3C, HOSTILE_LEN - 52);
+    store32(d + HOSTILE_LEN - 52, 0x4550);
+    store16(d + HOSTILE_LEN - 28, 0x20B);
+    store32(d + HOSTILE_LEN - 4, 0x140000);
+    var pe = parse_pe(d, HOSTILE_LEN);
+    assert(pe != 0, "a PE32+ file that ends inside the image base is still a PE file");
+    assert_eq(load64(pe + 48), 0, "with no image base");
+    store16(d + HOSTILE_LEN - 28, 0x10B);
+    pe = parse_pe(d, HOSTILE_LEN);
+    assert(pe != 0, "a PE32 file that ends before the image base too");
+    assert_eq(load64(pe + 48), 0, "with no image base either");
+
+    # Four bytes further from the end, it is there.
+    d = hostile_file();
+    store16(d, 0x5A4D);
+    store32(d + 0x3C, HOSTILE_LEN - 56);
+    store32(d + HOSTILE_LEN - 56, 0x4550);
+    store16(d + HOSTILE_LEN - 32, 0x20B);
+    store32(d + HOSTILE_LEN - 8, 0x140000);
+    store32(d + HOSTILE_LEN - 4, 1);
+    assert_eq(load64(parse_pe(d, HOSTILE_LEN) + 48), 0x100140000, "a PE32+ image base that ends with the file");
+    store16(d + HOSTILE_LEN - 32, 0x10B);
+    assert_eq(load64(parse_pe(d, HOSTILE_LEN) + 48), 1, "and a PE32 one");
+}
+
+# A little-endian ELF64 file with one program header at 64: a PT_INTERP of `size` bytes
+# at `offset`.
+fn elf_with_interp(offset, size) {
+    var d = hostile_file();
+    store32(d, 0x464C457F);
+    store8(d + 4, 2);
+    store8(d + 5, 1);
+    store8(d + 6, 1);
+    store16(d + 16, 3);
+    store16(d + 18, 62);
+    store64(d + 32, 64);
+    store16(d + 54, 56);
+    store16(d + 56, 1);
+    store32(d + 64, ELF_PT_INTERP);
+    store64(d + 72, offset);
+    store64(d + 96, size);
+    return d;
+}
+
+# The interpreter parse_elf finds in `d` (a Str), or 0.
+fn interp_of(d) {
+    return load64(parse_elf(d, HOSTILE_LEN) + 80);
+}
+
+fn test_elf_interp_bounds() {
+    test_group("elf_interp_bounds");
+
+    # Offset and size are u64s in the file and may be negative as an i64. The bytes in
+    # front of the file are 'B's here; in a scan of a mapped file nothing is mapped there.
+    assert_eq(interp_of(elf_with_interp(0 - 256, 64)), 0, "an offset below the file");
+    assert_eq(interp_of(elf_with_interp(9223372036854775707, 200)), 0, "an offset and size that wrap");
+    assert_eq(interp_of(elf_with_interp(HOSTILE_LEN - 8, 9)), 0, "one byte past the end");
+    assert_eq(interp_of(elf_with_interp(1024, 0 - 1)), 0, "a negative size");
+    assert_eq(interp_of(elf_with_interp(1024, 0)), 0, "no size at all");
+
+    var d = elf_with_interp(HOSTILE_LEN - 8, 8);
+    memcpy(d + HOSTILE_LEN - 8, "/lib/ld1", 8);
+    var interp = interp_of(d);
+    assert(interp != 0, "a path that ends with the file");
+    assert(str_eq(interp, str_from("/lib/ld1")), "and is read whole");
+}
+
+# A little-endian ELF32 file with no headers behind its own.
+fn elf32_file() {
+    var d = hostile_file();
+    store32(d, 0x464C457F);
+    store8(d + 4, 1);
+    store8(d + 5, 1);
+    store8(d + 6, 1);
+    store16(d + 16, 3);
+    store16(d + 18, 3);
+    return d;
+}
+
+# The file states how large a program or section header is, and may state less than one
+# is. `at` is where the one header starts and `size` what the file says of it.
+fn segments_of(at, size) {
+    var d = elf_with_interp(1024, 8);
+    store64(d + 32, at);
+    store16(d + 54, size);
+    return vec_len(load64(parse_elf(d, HOSTILE_LEN) + 72));
+}
+
+fn segments_of_32(at, size) {
+    var d = elf32_file();
+    store32(d + 28, at);
+    store16(d + 42, size);
+    store16(d + 44, 1);
+    return vec_len(load64(parse_elf(d, HOSTILE_LEN) + 72));
+}
+
+fn sections_of(at, size) {
+    var d = elf_with_interp(1024, 8);
+    store16(d + 56, 0);
+    store64(d + 40, at);
+    store16(d + 58, size);
+    store16(d + 60, 1);
+    return vec_len(load64(parse_elf(d, HOSTILE_LEN) + 48));
+}
+
+fn sections_of_32(at, size) {
+    var d = elf32_file();
+    store32(d + 32, at);
+    store16(d + 46, size);
+    store16(d + 48, 1);
+    return vec_len(load64(parse_elf(d, HOSTILE_LEN) + 48));
+}
+
+fn test_elf_short_entries() {
+    test_group("elf_short_entries");
+    assert_eq(segments_of(HOSTILE_LEN - 55, 4), 0, "no segment where 55 bytes are left");
+    assert_eq(segments_of(HOSTILE_LEN - 56, 4), 1, "one where 56 are");
+    assert_eq(segments_of(HOSTILE_LEN - 56, 57), 0, "none where the file says 57");
+    assert_eq(sections_of(HOSTILE_LEN - 63, 4), 0, "no section where 63 bytes are left");
+    assert_eq(sections_of(HOSTILE_LEN - 64, 4), 1, "one where 64 are");
+    assert_eq(sections_of(HOSTILE_LEN - 64, 65), 0, "none where the file says 65");
+
+    # In a 32-bit file a program header has 32 bytes and a section header 40.
+    assert_eq(segments_of_32(HOSTILE_LEN - 31, 4), 0, "32-bit: no segment where 31 bytes are left");
+    assert_eq(segments_of_32(HOSTILE_LEN - 32, 4), 1, "one where 32 are");
+    assert_eq(segments_of_32(HOSTILE_LEN - 32, 33), 0, "none where the file says 33");
+    assert_eq(sections_of_32(HOSTILE_LEN - 39, 4), 0, "32-bit: no section where 39 bytes are left");
+    assert_eq(sections_of_32(HOSTILE_LEN - 40, 4), 1, "one where 40 are");
+    assert_eq(sections_of_32(HOSTILE_LEN - 40, 41), 0, "none where the file says 41");
+
+    # The header of the section that holds the names, four bytes before the end. Behind
+    # the file stands an offset that would give the first section a name.
+    var d = elf_with_interp(1024, 8);
+    store16(d + 56, 0);
+    store64(d + 40, HOSTILE_LEN - 64);
+    store16(d + 58, 4);
+    store16(d + 60, 16);
+    store16(d + 62, 15);
+    store64(d + HOSTILE_LEN + 20, 1024);
+    memcpy(d + 1024, "stolen", 6);
+    var sections = load64(parse_elf(d, HOSTILE_LEN) + 48);
+    assert_eq(vec_len(sections), 1, "one section");
+    assert_eq(str_len(load64(vec_get(sections, 0))), 0, "whose name is not looked up behind the file");
+    return 0;
+}
+
 fn test_archive_hostile() {
     test_group("archive_hostile");
 
@@ -203,11 +492,16 @@ fn main() {
 
     test_in_bounds();
     test_null_inputs_analyze();
+    test_null_inputs_rules();
     test_null_inputs_strings_utils();
     test_null_inputs_hashing();
     test_null_inputs_parsers();
     test_negative_lengths();
     test_truncated_headers();
+    test_pe_names_at_the_end();
+    test_pe_numbers_at_the_end();
+    test_elf_interp_bounds();
+    test_elf_short_entries();
     test_archive_hostile();
 
     return assert_summary();

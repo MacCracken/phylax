@@ -11,6 +11,9 @@
 - At 1.3.0 the full suite (441 assertions) passes on aarch64 under qemu, and
   CI runs it there. The remaining aarch64 *correctness* defect, x86 `SYS_*` /
   `O_NOFOLLOW` globals overriding the stdlib, is in CHANGELOG 1.3.0.
+- Checked again at 1.4.1 on cyrius 6.7.24, and archived: the aarch64 build and
+  its suite pass, no `sys_stat` / `sys_rename` backfill is left in `src/`, and
+  the build prints neither the arity (§3) nor the duplicate-function (§4) warnings.
 
 *Original status (1.1.0):* open. None of these block the phylax 1.1.0 release on
 x86_64 Linux. The first one (`f64_log2`) blocks aarch64 cross-builds

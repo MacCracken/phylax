@@ -111,6 +111,16 @@ fn read_ascii(data, offset, max_len) {
     return str_from_raw(buf, max_len);
 }
 
+# The NUL-terminated name at `offset`, at most `max_len` bytes and never past the end
+# of the file. The caller has checked that `offset` is inside the data. Until 1.4.1 only
+# that was checked: a name with no NUL before the end of the file was read on into the
+# memory behind it.
+fn _pe_name_at(data, data_len, offset, max_len): Str {
+    var max = max_len;
+    if (max > data_len - offset) { max = data_len - offset; }
+    return read_ascii(data, offset, max);
+}
+
 # Read a fixed-length ASCII string (e.g. section name, 8 bytes)
 fn read_fixed_ascii(data, offset, len) {
     var buf = alloc(len + 1);
@@ -434,7 +444,7 @@ fn parse_pe_imports(data, data_len, pe) {
                     var dll_name = str_from("unknown");
                     if (name_off >= 0) {
                         if (name_off < data_len) {
-                            dll_name = read_ascii(data, name_off, 256);
+                            dll_name = _pe_name_at(data, data_len, name_off, 256);
                         }
                     }
                     vec_push(imports, pe_import_new(dll_name, str_from("")));
@@ -465,7 +475,7 @@ fn parse_pe_imports(data, data_len, pe) {
                                             var hint_off = rva_to_offset(pe, hint_rva);
                                             if (hint_off >= 0) {
                                                 if (hint_off + 2 < data_len) {
-                                                    var func_name = read_ascii(data, hint_off + 2, 256);
+                                                    var func_name = _pe_name_at(data, data_len, hint_off + 2, 256);
                                                     vec_push(import_funcs,
                                                       pe_import_new(dll_name, func_name));
                                                 }
@@ -537,7 +547,7 @@ fn parse_pe_exports(data, data_len, pe) {
             var str_off = rva_to_offset(pe, nrva);
             if (str_off >= 0) {
                 if (str_off < data_len) {
-                    var name = read_ascii(data, str_off, 256);
+                    var name = _pe_name_at(data, data_len, str_off, 256);
                     vec_push(exports, name);
                 }
             }
@@ -583,7 +593,9 @@ fn detect_tls_callbacks(data, data_len, pe) {
         var cb_rva = cb_va - load64(pe + 48);
         var cb_off = rva_to_offset(pe, cb_rva);
         if (cb_off >= 0) {
-            if (cb_off + 4 <= data_len) {
+            var cb_size = 4;
+            if (is_64) { cb_size = 8; }
+            if (in_bounds(cb_off, cb_size, data_len) == 1) {
                 # Check if at least one callback pointer is non-zero
                 var first = 0;
                 if (is_64) { first = read_u64_le(data, cb_off); }
@@ -635,7 +647,7 @@ fn parse_debug_directory(data, data_len, pe) {
                         # RSDS: 4 sig + 16 GUID + 4 age = 24 bytes header
                         var pdb_off = daddr + 24;
                         if (pdb_off < data_len) {
-                            var pdb = read_ascii(data, pdb_off, 260);
+                            var pdb = _pe_name_at(data, data_len, pdb_off, 260);
                             store64(pe + 96, pdb);
                             return 1;
                         }
@@ -800,13 +812,17 @@ fn parse_pe(data, data_len) {
         store64(pe + 32, 1);
         if (in_bounds(opt_offset, 24, data_len) == 0) { return 0; }
         store64(pe + 40, read_u32_le(data, opt_offset + 16));
-        store64(pe + 48, read_u64_le(data, opt_offset + 24));
+        if (in_bounds(opt_offset, 32, data_len) == 1) {
+            store64(pe + 48, read_u64_le(data, opt_offset + 24));
+        }
     } else {
         if (opt_magic == PE_OPT_MAGIC_32) {
             store64(pe + 32, 0);
             if (in_bounds(opt_offset, 28, data_len) == 0) { return 0; }
             store64(pe + 40, read_u32_le(data, opt_offset + 16));
-            store64(pe + 48, read_u32_le(data, opt_offset + 28));
+            if (in_bounds(opt_offset, 32, data_len) == 1) {
+                store64(pe + 48, read_u32_le(data, opt_offset + 28));
+            }
         } else {
             return 0;  # Unknown optional header magic
         }

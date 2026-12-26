@@ -62,8 +62,10 @@ var G_YARA_ENGINE = 0;
 
 fn get_yara_engine() {
     if (G_YARA_ENGINE == 0) {
+        var kept = _phylax_keep_begin();
         G_YARA_ENGINE = yara_engine_new();
         yara_engine_load_builtin_rules(G_YARA_ENGINE);
+        _phylax_keep_end(kept);
     }
     return G_YARA_ENGINE;
 }
@@ -147,8 +149,7 @@ fn phylax_read_sized(path, size) {
     return str_new(buf, n);
 }
 
-# Request-header scratch buffer for http_post. Sized to hold a request line,
-# Host / Content-Type / Content-Length / Connection headers and the URL path.
+# The most bytes http_post's request line and headers may take.
 var HTTP_REQ_BUFSZ = 4096;
 
 # A zeroed http_post response: status 0, no body. Every field matters —
@@ -163,11 +164,61 @@ fn http_post_err() {
     return e;
 }
 
+# The request line and headers of a POST, up to and with the blank line, as a Str.
+# `host`, `path` and `content_type` are C strings. 0 when they do not fit
+# HTTP_REQ_BUFSZ: host and path come from a URL a user can set (`--hoosh-url`, the
+# config file), so the length is worked out before anything is copied.
+fn _http_post_head(host, port, path, content_type, body_len) {
+    # The port belongs in Host unless it is 80 (RFC 9110, 7.2). Until 1.4.1 it was left
+    # out, and a server on another port was told port 80.
+    var port_text = str_from("");
+    if (port != 80) { port_text = str_cat(str_from(":"), str_from_int(port)); }
+    var len_text = str_from_int(body_len);
+
+    var plen = strlen(path);
+    var hlen = strlen(host);
+    var ctlen = strlen(content_type);
+    # 79 bytes of fixed text: 5 + 11 + 6 + 2 + 14 + 2 + 16 + 23
+    var need = 79 + plen + hlen + str_len(port_text) + ctlen + str_len(len_text);
+    if (need > HTTP_REQ_BUFSZ) { return 0; }
+
+    var req = alloc(HTTP_REQ_BUFSZ);
+    var pos = 0;
+    memcpy(req, "POST ", 5); pos = 5;
+    memcpy(req + pos, path, plen); pos = pos + plen;
+    memcpy(req + pos, " HTTP/1.0\r\n", 11); pos = pos + 11;
+
+    memcpy(req + pos, "Host: ", 6); pos = pos + 6;
+    memcpy(req + pos, host, hlen); pos = pos + hlen;
+    memcpy(req + pos, str_data(port_text), str_len(port_text)); pos = pos + str_len(port_text);
+    memcpy(req + pos, "\r\n", 2); pos = pos + 2;
+
+    memcpy(req + pos, "Content-Type: ", 14); pos = pos + 14;
+    memcpy(req + pos, content_type, ctlen); pos = pos + ctlen;
+    memcpy(req + pos, "\r\n", 2); pos = pos + 2;
+
+    memcpy(req + pos, "Content-Length: ", 16); pos = pos + 16;
+    memcpy(req + pos, str_data(len_text), str_len(len_text)); pos = pos + str_len(len_text);
+    memcpy(req + pos, "\r\nConnection: close\r\n\r\n", 23); pos = pos + 23;
+    return str_new(req, pos);
+}
+
+# Send all of the head of a request, then all of its body (both Str): one sock_send may take
+# only part, and its count was ignored until 1.4.1. The body stays here when the head did
+# not go whole, because the server would read it as the rest of the head.
+fn _http_send_request(fd, head, body) {
+    if (sock_send_all(fd, str_data(head), str_len(head)) == str_len(head)) {
+        sock_send_all(fd, str_data(body), str_len(body));
+    }
+    return 0;
+}
+
 # http_post — POST request using raw TCP sockets
 # url: C string "http://host:port/path"
 # body: Str with the request body
 # content_type: C string like "application/json"
-# Returns: response struct (status at +0, body Str at +8, body_len at +16) or error
+# Returns: response struct (status at +0, body pointer at +8, its length at +16). A request
+# that gets no answer has status 0 — the result itself is never 0.
 fn http_post(url, body, content_type) {
     var parsed = _http_parse_url(url);
     if (parsed == 0) {
@@ -175,50 +226,12 @@ fn http_post(url, body, content_type) {
     }
     var host = load64(parsed);
     var port = load64(parsed + 8);
-    var path = load64(parsed + 16);
-
-    # Build POST request headers into a fixed 4 KiB buffer. The host and
-    # path come from a caller-supplied URL (`--hoosh-url`, config file), so
-    # bound them before any memcpy: 96 bytes covers the fixed request-line
-    # and header text plus the Content-Length digits and the NUL.
-    var req = alloc(HTTP_REQ_BUFSZ);
-    var ctlen = strlen(content_type);
-    var hdr_budget = strlen(path) + strlen(host) + ctlen + 96;
-    if (hdr_budget > HTTP_REQ_BUFSZ) {
+    var head = _http_post_head(host, port, load64(parsed + 16), content_type, str_len(body));
+    if (head == 0) {
         var oversize = str_from("http_post: request headers exceed buffer");
         sakshi_error(str_data(oversize), str_len(oversize));
         return http_post_err();
     }
-    var pos = 0;
-
-    # "POST /path HTTP/1.0\r\n"
-    memcpy(req, "POST ", 5); pos = 5;
-    var plen = strlen(path);
-    memcpy(req + pos, path, plen); pos = pos + plen;
-    memcpy(req + pos, " HTTP/1.0\r\n", 11); pos = pos + 11;
-
-    # "Host: host\r\n"
-    memcpy(req + pos, "Host: ", 6); pos = pos + 6;
-    var hlen = strlen(host);
-    memcpy(req + pos, host, hlen); pos = pos + hlen;
-    memcpy(req + pos, "\r\n", 2); pos = pos + 2;
-
-    # "Content-Type: ...\r\n"
-    memcpy(req + pos, "Content-Type: ", 14); pos = pos + 14;
-    memcpy(req + pos, content_type, ctlen); pos = pos + ctlen;
-    memcpy(req + pos, "\r\n", 2); pos = pos + 2;
-
-    # "Content-Length: N\r\n"
-    var body_data = str_data(body);
-    var body_len = str_len(body);
-    var cl_str = str_from_int(body_len);
-    memcpy(req + pos, "Content-Length: ", 16); pos = pos + 16;
-    memcpy(req + pos, str_data(cl_str), str_len(cl_str)); pos = pos + str_len(cl_str);
-    memcpy(req + pos, "\r\n", 2); pos = pos + 2;
-
-    # "Connection: close\r\n\r\n"
-    memcpy(req + pos, "Connection: close\r\n\r\n", 21); pos = pos + 21;
-    store8(req + pos, 0);
 
     # Connect.
     #
@@ -249,12 +262,9 @@ fn http_post(url, body, content_type) {
     var conn_t, conn_v = sock_connect(fd, ip, port);
     if (is_err_result(conn_t) == 1) { sys_close(fd); return http_post_err(); }
 
-    # Send headers
-    sock_send(fd, req, pos);
-    # Send body
-    if (body_len > 0) {
-        sock_send(fd, body_data, body_len);
-    }
+    # A send that fails is not the end. A server may answer before it has read everything
+    # and close, so read what it said; nothing is status 0.
+    _http_send_request(fd, head, body);
 
     # Read response
     var rbuf = alloc(65536);
@@ -274,17 +284,22 @@ fn http_post(url, body, content_type) {
     }
     sys_close(fd);
 
-    return _http_parse_response(rbuf, total);
+    var answer = _http_parse_response(rbuf, total);
+    if (answer == 0) { return http_post_err(); }
+    return answer;
 }
 
 # str_to_int — parse a decimal integer string to i64
-# Returns 0 if the string is empty or non-numeric.
+# Returns 0 if the string is empty or non-numeric, and the largest or the smallest i64 for
+# a number beyond it. Until 1.4.1 such a number wrapped: a rule's at_offset of 2^63 became
+# negative, which means "anywhere".
 fn phylax_str_to_int(s) {
     if (s == 0) { return 0; }
     var slen = str_len(s);
     if (slen == 0) { return 0; }
     var sd = str_data(s);
     var result = 0;
+    var largest = 0x7FFFFFFFFFFFFFFF;
     var neg = 0;
     var start = 0;
     if (load8(sd) == 0x2D) {
@@ -295,6 +310,10 @@ fn phylax_str_to_int(s) {
         var c = load8(sd + i);
         if (c < 48) { return result; }
         if (c > 57) { return result; }
+        if (result > (largest - (c - 48)) / 10) {
+            if (neg) { return 0 - largest - 1; }
+            return largest;
+        }
         result = result * 10 + (c - 48);
     }
     if (neg) { result = 0 - result; }
@@ -302,7 +321,7 @@ fn phylax_str_to_int(s) {
 }
 
 # ================================================================
-# Utility — ISO 8601 timestamp (replacement for stdlib iso8601 which hangs)
+# Utility — timestamp for people. The stdlib's iso8601 writes "…T…Z" and a cstr
 # ================================================================
 
 # Format epoch seconds as "YYYY-MM-DD HH:MM:SS" Str

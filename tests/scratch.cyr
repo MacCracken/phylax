@@ -1,0 +1,12 @@
+# What the tests write under /tmp, taken away again. Included by the tests that write.
+
+# Remove `path` (a cstr), and all that is in it when it is a folder. A link is removed, not
+# followed. Returns 0, or a negative error when something of it is left.
+fn scratch_remove(path) {
+    if (xunlink(path) == 0) { return 0; }
+    var names = dir_list(str_from(path));
+    for (var i = 0; i < vec_len(names); i = i + 1) {
+        scratch_remove(str_to_cstr(str_cat(str_cat(str_from(path), str_from("/")), vec_get(names, i))));
+    }
+    return xrmdir(path);
+}

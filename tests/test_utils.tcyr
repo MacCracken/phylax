@@ -1,6 +1,7 @@
 # Utility primitives — utils.cyr surface (memmem, hex encode/decode)
 
 include "src/lib.cyr"
+include "tests/scratch.cyr"
 
 fn test_memmem() {
     test_group("memmem");
@@ -65,6 +66,26 @@ fn test_hex() {
     # Empty
     var hex_empty = phylax_hex_encode(data, 0);
     assert_eq(str_len(hex_empty), 0, "hex_encode empty");
+}
+
+fn test_str_to_int() {
+    test_group("str_to_int");
+    var largest = 0x7FFFFFFFFFFFFFFF;
+    var smallest = 0 - largest - 1;
+    assert_eq(phylax_str_to_int(str_from("0")), 0, "zero");
+    assert_eq(phylax_str_to_int(str_from("42")), 42, "a number");
+    assert_eq(phylax_str_to_int(str_from("-42")), 0 - 42, "a negative one");
+    assert_eq(phylax_str_to_int(str_from("12MB")), 12, "up to the first other character");
+    assert_eq(phylax_str_to_int(str_from("MB")), 0, "nothing before it");
+    assert_eq(phylax_str_to_int(str_from("")), 0, "an empty string");
+    assert_eq(phylax_str_to_int(0), 0, "no string");
+    assert_eq(phylax_str_to_int(str_from("9223372036854775806")), largest - 1, "one below the largest i64");
+    assert_eq(phylax_str_to_int(str_from("9223372036854775807")), largest, "the largest i64");
+    assert_eq(phylax_str_to_int(str_from("9223372036854775808")), largest, "one more stays there (was negative)");
+    assert_eq(phylax_str_to_int(str_from("18446744073709551618")), largest, "2^64 + 2 too (was 2)");
+    assert_eq(phylax_str_to_int(str_from("-9223372036854775807")), 0 - largest, "one above the smallest");
+    assert_eq(phylax_str_to_int(str_from("-9223372036854775808")), smallest, "the smallest i64");
+    assert_eq(phylax_str_to_int(str_from("-9223372036854775809")), smallest, "one less stays there (was positive)");
 }
 
 fn test_hex_decode() {
@@ -146,7 +167,10 @@ fn main() {
     test_memmem_variants();
     test_hex();
     test_hex_decode();
+    test_str_to_int();
     test_read_file_sizes();
+
+    assert_eq(scratch_remove(RF_DIR), 0, "nothing stays in /tmp");
 
     return assert_summary();
 }

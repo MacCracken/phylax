@@ -135,6 +135,21 @@
 - **One search pass for all patterns**: 3.35 ms → 0.15 ms per 64 KiB, with more rules
 - Suite 786 → **979**, on x86_64 and aarch64; 783 of them on agnos in QEMU
 
+### v1.4.1 — cyrius 6.7.24, and files built to crash the scanner (2026-12-24)
+- cyrius 6.7.18 → **6.7.24**; bote 3.9.0 / majra 2.13.1 / libro 2.15.0; folded
+  sakshi 2.7.1 / sigil 3.14.9 / bayan 1.11.7
+- **A crafted ELF file ended `phylax scan` with SIGSEGV**; four PE names and the ELF
+  header tables were read past the end of the file
+- **What phylax keeps survives the caller's allocation scopes** (cyrius 6.7.19)
+- **A client that hung up ended the daemon**; `rules fetch` saved half a file, and lost the
+  old one when the disk was full; `http_post` could send half a body, and named no port in
+  `Host`
+- **`at_offset` in TOML rules** (library): an offset near the largest i64 ended the scan with
+  SIGSEGV; larger ones wrapped, `nocase` was ignored, and findings named other places
+- `scripts/check-names.sh` holds ADR 0002's name rule in CI. The 6.7.24 library had just
+  made one of phylax's names a hard error for a program that also uses sankoch
+- Suite 979 → **1,197**, on x86_64 and aarch64; x86_64 binary 957 KB → 329 KB
+
 ## Backlog
 
 ### What phylax still does not detect
@@ -154,9 +169,8 @@ The starter set is small on purpose. In the order that would help most:
 - zstd, xz, bzip2 and 7z are reported as `high_entropy` (MEDIUM): 12,509 of the 12,970 such
   findings on clean files. They should be known types with the INFO note that GZIP has.
 
-### v0.9.1 — TAR Support
-- TAR header parsing (512-byte blocks)
-- Scan embedded files in TAR archives
+### ~~v0.9.1 — TAR Support~~ (DONE)
+- TAR headers are parsed and the files inside are scanned (`tar_scan_entries` in `src/archive.cyr`).
 
 ### v0.9.2 — Threat Intel
 - STIX/TAXII JSON indicator import
@@ -165,7 +179,11 @@ The starter set is small on purpose. In the order that would help most:
 
 ### v0.9.3 — Deflate Decompression
 - GZIP/ZIP deflate decompression for compressed entry scanning
-- Inflate algorithm implementation in Cyrius
+- ~~Inflate algorithm implementation in Cyrius~~ — not needed. The stdlib's `sankoch` has
+  `gzip_decompress_capped` and `deflate_decompress_with_ratio_cap` (checked in cyrius
+  6.7.24); use the capped forms, the input is untrusted. It also has zstd, xz and bzip2,
+  and no 7z container reader. What is left is phylax's: the output limits per archive,
+  the entries inside, and the tests.
 
 ### ~~Dep hygiene — drop transitive agnosys~~ (RESOLVED)
 - Closed by the ordinary pin sweeps: sigil 3.8.1 internalized its trust/firmware
@@ -174,7 +192,7 @@ The starter set is small on purpose. In the order that would help most:
 
 ### ~~Fix the JSON and SARIF report renderers (SIGSEGV)~~ (RESOLVED)
 - Fixed on main immediately after the 1.2.5 sweep — see the CHANGELOG
-  `[Unreleased]` stanza and `docs/adr/0001-string-and-json-representation-boundaries.md`.
+  `[1.2.6]` section and `docs/adr/0001-string-and-json-representation-boundaries.md`.
 - Root cause was two representation mistakes, not one: raw argv C-strings handed
   to functions expecting `Str` fat pointers, and a HashMap handed to `json_build`,
   which wants a flat `Vec` of `{key, value}` pairs. Both classes were also live in
@@ -196,7 +214,13 @@ The starter set is small on purpose. In the order that would help most:
 - ⚠ Measured at 1.2.5: **simply deleting the two blocks does not help.** The
   pull survives transitively through bote, phylax loses control of the
   versions, and a *larger* majra bundle is staged (locked files 65 → 79).
-  Re-measure before acting; that figure predates 6.6.20.
+- Measured again at 1.4.1 (cyrius 6.7.24, bote 3.9.0): still no help. The locked files
+  go from 69 to 68, but bote's own majra (`dist/majra.cyr`, 240,791 bytes) is staged in
+  place of the two small modules, the x86_64 binary is 480 bytes larger, and five
+  warnings appear. Four are for values: majra numbers `PRIORITY_CRITICAL` … `PRIORITY_LOW`
+  from 0 up, `src/queue.cyr` from 3 down. One is for a function: majra has an `err_name`
+  too, and phylax's (`src/types.cyr`) replaces it. It needs bote to make the two deps
+  optional for `bote-core`.
 - ~~The sigil double-stage~~ — **RESOLVED by cyrius 6.6.11** (S2): a git dep's
   thin sigil files are no longer vendored when `sigil` is a stdlib leaf. At 1.2.8
   the `lib/sigil_*.cyr` leaves are gone and the 232 duplicate-fn warnings with them.
@@ -211,8 +235,8 @@ The starter set is small on purpose. In the order that would help most:
 - cyrius 6.7.14 removed the 4,096-run cap; at 1.3.1 on 6.7.18 the x86_64 binary
   is 914 KB again (it was 2.36 MB at 1.3.0).
 - Remaining: **aarch64 does not compact at all** ("no compaction repair model
-  yet"), so the aarch64 binary is 3.29 MB and grows with every dep (bote-core
-  is 824 fns at 3.8.11; phylax calls a handful). Toolchain-side.
+  yet", still so in cyrius 6.7.24), so the aarch64 binary is 2.51 MB at 1.4.1 (3.43 MB
+  at 1.4.0) where the x86_64 one is 329 KB. Toolchain-side.
 
 ### ~~Config file has no effect~~ (DONE at 1.3.3)
 - The `CFG_*` values are applied with flag > config > default, and shown by
@@ -225,6 +249,14 @@ The starter set is small on purpose. In the order that would help most:
 - YARA syntax still missing from the `.yar` parser (reported as an error since 1.3.5):
   regular expressions, hex wildcards / jumps / alternatives, `wide`, `fullword`, `$a at N`,
   `#a`, `any of ($a*)`, `uint16(…)`. Most published rule sets need several of these.
+- A `filesize` in `KB` or `MB` is multiplied without a check (`yar_parse_size`). From 8 EiB
+  on, `8796093022208MB`, the number wraps and the comparison can be wrong. It should be an error,
+  as a number that is too large by itself is.
+
+### `--exit-code` takes any number
+- Only the lowest byte of an exit code reaches the shell, so `--exit-code 256` makes a scan
+  with findings exit 0, and so does every number below the smallest 64-bit one. `cmd_scan`
+  should refuse what is not 1 to 255.
 
 ### Quarantine callers
 - Releasing a file replaces whatever is now at its original path.
@@ -232,30 +264,79 @@ The starter set is small on purpose. In the order that would help most:
 
 ### TOML rule pattern type `regex`
 - The TOML loader treats every pattern type other than `hex` as a literal
-  string, so a `type = "regex"` pattern is matched literally. Either map it to
-  the regex matcher the `.yar` path uses, or refuse it.
+  string, so a `type = "regex"` pattern is matched literally. phylax has no regular
+  expressions (the `.yar` parser refuses them), so either they come to both, or this
+  loader refuses the type too.
 
-### Outbound HTTP and daemon hardening
-- `http_post`: use `sock_send_all` (6.6.8) instead of ignoring `sock_send`'s count;
-  send `Host: host:port` (6.6.11 fixed the stdlib client's equivalent).
-- Daemon: the raw `sys_write(client, …)` reply path can still raise SIGPIPE;
-  6.6.16's fix (CYRIUS-2026-0025, formerly CVE-74) covers the socket send path only.
+### Outbound HTTP
+- ~~Partial sends, `Host` without its port, SIGPIPE in the daemon's reply~~ — DONE at 1.4.1.
+- **`http_post` has no deadline.** A server that accepts and never answers holds
+  `scan --triage` for as long as it likes. The stdlib's `http_get` gives up after 5 s of
+  silence; a model may think for longer, so the limit has to be chosen, and probably
+  configured.
+- **`rules fetch` takes `http://` only, and 64 KiB at most.** Rules should not travel
+  unprotected. TLS brings a much larger program, so it needs a decision; until then,
+  download with another tool and check with `rules validate`.
+- **An answer without a `Content-Length` is saved even when its connection broke.** The HTTP
+  client of cyrius 6.7.24 does not tell a reset from the end; the one of 6.8.3 does. After a
+  move there, `http_answer_is_whole` in `src/cli.cyr` can go.
+
+### Folders with links that lead back
+- `scan`, `report` and `collect_files` follow a link to a folder, also to one they are in. One
+  such link scans its files 41 times, until the kernel refuses the path; two in one folder
+  double the paths at each of these steps, and a scan of such a folder was still running
+  after a minute (both measured at 1.4.1, and 1.4.0 does the same). Looking at each
+  folder once stops both. It also means that a file which can be reached by two names is
+  listed under one of them, so which name that is has to be decided.
+
+### Long-running processes
+- `daemon` and `watch` never give back what a scan allocated: 200 requests for one file of
+  1 MB took the daemon from 4 MB of memory to 202 MB (1.4.1). An allocation scope around each
+  scan (`alloc_push`, cyrius 6.7.19) and an `munmap` for the mapped file would do it. What
+  phylax keeps between scans is out of the scope's reach since 1.4.1.
+- The daemon reads each request without a deadline, so a client that says nothing holds up the
+  others.
+
+### The daimon client
+`src/integration.cyr` speaks an interface that daimon 2.5.6 does not have, read in its
+source on 2026-12-24. Nothing in the CLI calls these functions, so this is library only.
+- `daimon_register` posts to `/v1/agents/register` and reads `agent_id`. daimon takes
+  `POST /v1/agents` and answers with a numeric `id`.
+- `daimon_heartbeat` posts to `/v1/agents/{id}/heartbeat`, for which daimon has no route.
+- `daimon_deregister` posts to `/v1/agents/{id}/deregister`. daimon takes
+  `DELETE /v1/agents/{id}`, and `http_post` can only POST.
+Settle the interface with daimon first, then change the client, the integration guide and
+the tests in one step.
+
+### TLSH digests come from a wrongly sorted list
+- The insertion sort in `tlsh_hash` writes the key to slot 0 when it should stop above
+  it: 5, 9, 7, 1, 8 becomes 8, 7, 9, 9, 9. The quartiles are read from that list, so a
+  digest is stable and comparable with phylax's own, but it is not what the algorithm
+  asks for. A repair changes every digest, and with it every stored one: it needs a
+  minor version and a note, and is the time to compare with the reference
+  implementation's test vectors.
 
 ### CI gate gaps
 - ~~CI ran `cyrius deps` before `--verify`, so a missing lock row could not fail
   the gate~~ — closed at 1.3.0 with `cyrius deps --locked` run first.
-- Nothing builds a *consumer* of `dist/phylax*.cyr`; 1.2.8 and 1.3.0 did it by
+- Nothing builds a *consumer* of `dist/phylax*.cyr`; 1.2.8, 1.3.0 and 1.4.1 did it by
   hand in scratch (`CYRIUS_LOCAL=1` for the `path` override since 6.7.6). A tiny
   consumer job would make the sidecar contract a gate.
-- Nothing gates ADR 0002's name rule. 1.3.0 found `F64_255` / `F64_ONE` by
-  scanning phylax's top-level names against the toolchain's `lib/` by hand; a
-  scripted version of that scan belongs in CI.
+- ~~Nothing gates ADR 0002's name rule~~ — closed at 1.4.1 by `scripts/check-names.sh`,
+  which reads the vendored `lib/` and the whole library of the pinned cyrius. majra's
+  full bundle is in neither, and a program that links it beside phylax gets five names twice,
+  of which the last definition wins everywhere. The four `PRIORITY_*` values of
+  `src/queue.cyr` differ from majra's. `err_name` of `src/types.cyr`, which is in the `core`
+  bundle too, returns a `Str` where majra's returns a C string: the case that ADR 0002's
+  rule 3 is about. Renaming them in phylax is a breaking change.
 
 ## v1.0 Criteria
 
 - All v0.9.x items complete
-- Heap management: mmap_anon for large allocs (eliminates heap exhaustion)
-- cc5 register spill fix for exit code propagation
+- ~~Heap management: mmap_anon for large allocs~~ — done on Linux: files are mapped and large
+  buffers come from `mmap_anon` (agnos has neither, `src/agnos_compat.cyr`)
+- ~~cc5 register spill fix for exit code propagation~~ — dropped: it was not a compiler bug
+  (`docs/bugs/cc5-register-spill-response.md`)
 - 95%+ test coverage
 - Benchmark parity within 5x for core operations
 - Security audit complete
@@ -335,10 +416,8 @@ All of it is `src/cli.cyr`, which sits outside both `[lib]` and `[lib.core]`
 
 ### Gaps (none block)
 
-- [ ] **Case-insensitive enum.** `cmdit_enum` matches bytes, so
-  `--severity-threshold HIGH` (accepted today) would fail. Keep `cmdit_str` +
-  `parse_severity`, or go lower-case-only and CHANGELOG it. One-consumer evidence
-  (`src/yara.cyr:866`, the `str_lower`) for an append-only case-folding modifier.
+- [x] ~~**Case-insensitive enum.**~~ cmdit has `cmdit_enum_nocase(h, idx)` since 1.3.6, so
+  `--severity-threshold HIGH` stays accepted.
 - [ ] **Streams and exit codes.** Help and errors go to stdout and usage errors exit
   1; cmdit renders to stderr and uses 2. Keep `print_usage` (fix the three
   omissions by hand) and the existing messages; decide 1 vs 2 for the new errors
@@ -351,15 +430,13 @@ All of it is `src/cli.cyr`, which sits outside both `[lib]` and `[lib.core]`
 
 ### The manifest change
 
-Append after `[deps.libro]`, with `path` like the majra/bote/libro blocks.
-`"io"`/`"args"` are already listed (`cyrius.cyml:64`), there is no `"flags"`, and
-no pin bump is needed (the dist compiles on 6.6.2):
+Append after `[deps.libro]`, without a `path` line, like the blocks above it.
+`"io"`/`"args"` are already listed and there is no `"flags"`:
 
 ```
 [deps.cmdit]
 git = "https://github.com/MacCracken/cmdit.git"
-path = "../cmdit"
-tag = "1.3.0"
+tag = "1.5.3"
 modules = ["dist/cmdit.cyr"]
 ```
 

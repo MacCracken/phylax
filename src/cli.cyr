@@ -765,8 +765,85 @@ fn cmd_rules_validate(files) {
 }
 
 # ================================================================
+# CLI — Saving a rules file
+# ================================================================
+
+# 1 when what is at `path` (a cstr) is written into, not replaced by a new file: a
+# device or a pipe; a file of another user than `euid`, who would find the new one owned
+# by us; and a file we may not write, where the write then fails as it should. 0 for a
+# path with nothing there.
+fn save_goes_into(path, euid) {
+    var st[STAT_BUFSZ];
+    if (xstat(path, &st) < 0) { return 0; }
+    if ((load64(&st + STAT_MODE) & 0o170000) != PHYLAX_KIND_FILE) { return 1; }
+    #ifdef CYRIUS_TARGET_LINUX
+    if (load32(&st + STAT_UID) != euid) { return 1; }
+    #endif
+    var fd = file_open(path, O_WRONLY, 0);
+    if (fd < 0) { return 1; }
+    file_close(fd);
+    return 0;
+}
+
+# 1 when `rc`, a failed write's negative errno, says that the disk did not take the
+# bytes: EIO, EFBIG, ENOSPC, EDQUOT. agnos answers every failure with -1, so there it is
+# every failure.
+fn disk_refused(rc) {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return rc < 0;
+    #else
+    return rc == 0 - 5 || rc == 0 - 27 || rc == 0 - 28 || rc == 0 - 122;
+    #endif
+}
+
+# Save the `len` bytes at `buf` as the file `path` (a cstr). Returns 1, or 0 when they
+# are not all there.
+#
+# The new file is finished under another name and then takes the old one's place, so a
+# full disk leaves the old one as it was. Until 1.4.1 it was written into the old one,
+# which empties that first. Still written into: what save_goes_into names, and a file
+# that cannot be replaced where it is (a folder that takes no new file, a mount point).
+fn save_whole_file(path, buf, len) {
+    if (save_goes_into(path, sys_geteuid()) == 0) {
+        var rc = file_replace_atomic(path, buf, len);
+        if (rc == 0) { return 1; }
+        if (disk_refused(rc)) { return 0; }
+    }
+    return file_write_all(path, buf, len) == len;
+}
+
+# ================================================================
 # CLI — Subcommand: rules fetch
 # ================================================================
+
+# The most bytes the stdlib's HTTP client reads of an answer.
+var HTTP_ANSWER_MAX = 65536;
+
+# Whether the `total` bytes at `buf` are a whole HTTP answer, whose body is the last
+# `body_len` of them: 1 when they are as many as its Content-Length says, 0 when they are
+# fewer, when that is no number, or when the client's limit ended the answer. 2 when the
+# server gave no length: then the end of the connection ends the answer, and one that
+# broke cannot be told from it.
+fn http_answer_is_whole(buf, total, body_len) {
+    var head = total - body_len;
+    var lower = str_data(str_lower(str_new(buf, head)));
+    var at = memmem(lower, head, "\ncontent-length:", 16);
+    if (at < 0) {
+        if (total < HTTP_ANSWER_MAX) { return 2; }
+        return 0;
+    }
+    at = at + 16;
+    while (at < head && (load8(lower + at) == 32 || load8(lower + at) == 9)) { at = at + 1; }
+    var want = 0;
+    var digits = 0;
+    while (at < head && digits < 18 && load8(lower + at) >= 48 && load8(lower + at) <= 57) {
+        want = want * 10 + load8(lower + at) - 48;
+        at = at + 1;
+        digits = digits + 1;
+    }
+    if (digits == 0) { return 0; }
+    return body_len >= want;
+}
 
 fn cmd_rules_fetch(url, output_path) {
     if (url == 0) {
@@ -781,9 +858,14 @@ fn cmd_rules_fetch(url, output_path) {
 
     str_println(str_cat(str_from("Fetching rules from: "), str_from(url)));
 
-    var resp = http_get(url);
+    # http_get by its parts, for what they know and it does not say: how many bytes came,
+    # headers included. It gives the first 64 KiB of a longer answer, or what came before
+    # a broken connection, as a success. Until 1.4.1 such a piece was saved as the rules.
+    var rc, total, rbuf = _http_fetch(0, url);
+    var resp = 0;
+    if (rc == 0) { resp = _http_parse_response(rbuf, total); }
     if (resp == 0) {
-        str_println(str_from("Error: failed to fetch rules"));
+        str_println(str_from("Error: failed to fetch rules (http:// only)"));
         return 1;
     }
 
@@ -799,15 +881,21 @@ fn cmd_rules_fetch(url, output_path) {
         str_println(str_from("Error: empty response"));
         return 1;
     }
+    var whole = http_answer_is_whole(rbuf, total, body_len);
+    if (whole == 0) {
+        str_println(str_from("Error: the answer is not complete; nothing was saved"));
+        str_println(str_from("(phylax fetches at most 64 KiB, headers included)"));
+        return 1;
+    }
+    if (whole == 2) {
+        str_println(str_from("Note: the server did not say how long the file is."));
+        str_println(str_from("(if the connection broke, the end of it is missing)"));
+    }
 
-    # Write to file
-    var fd = file_open(output_path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
-    if (fd < 0) {
+    if (save_whole_file(output_path, body, body_len) == 0) {
         str_println(str_cat(str_from("Error: cannot write to "), str_from(output_path)));
         return 1;
     }
-    sys_write(fd, body, body_len);
-    sys_close(fd);
 
     str_println(str_cat(str_from("Saved "), str_from_int(body_len)));
     str_println(str_cat(str_from(" bytes to "), str_from(output_path)));
@@ -903,7 +991,7 @@ fn cmd_intel_import(stix_path) {
     }
 
     var output = intel_rules_text(hashes, stix_path);
-    if (file_write_all("phylax-intel.yar", str_data(output), str_len(output)) < 0) {
+    if (save_whole_file("phylax-intel.yar", str_data(output), str_len(output)) == 0) {
         str_println(str_from("Error: cannot write phylax-intel.yar"));
         return 1;
     }
@@ -1090,6 +1178,15 @@ fn daemon_response(result) {
     return str_cat(resp, str_from("}\n"));
 }
 
+# Send `result`'s reply to `client`. Returns the bytes sent, or a negative errno when
+# the client is gone. Through the stdlib's socket send, which never raises SIGPIPE: until
+# 1.4.1 this was a plain write, and a client that hung up before its reply ended the
+# daemon.
+fn daemon_reply(client, result) {
+    var resp = daemon_response(result);
+    return sock_send_all(client, str_data(resp), str_len(resp));
+}
+
 fn cmd_daemon(socket_path, rules_path) {
     str_println(str_cat(str_from("Phylax daemon v"), VERSION));
     if (rules_ready(rules_path) == 0) { return 1; }
@@ -1131,10 +1228,7 @@ fn cmd_daemon(socket_path, rules_path) {
                 # Scan the file
                 var result = run_scan(spath, rules_path);
 
-                var resp = daemon_response(result);
-
-                # Send response
-                sys_write(client, str_data(resp), str_len(resp));
+                daemon_reply(client, result);
             }
             sys_close(client);  # close client
         }

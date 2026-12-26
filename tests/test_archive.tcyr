@@ -97,7 +97,7 @@ fn z_start() {
 # Append a ZIP entry named "a" whose header gives these sizes, holding `body`.
 fn z_entry(method, flags, comp, uncomp, body, blen) {
     var h = Z_BUF + Z_LEN;
-    store32(h, ZIP_SIG_LOCAL);
+    store32(h, PHYLAX_ZIP_SIG_LOCAL);
     store8(h + 6, flags);
     store8(h + 8, method);
     store32(h + 18, comp);

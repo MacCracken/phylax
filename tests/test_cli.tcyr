@@ -11,6 +11,7 @@
 
 include "src/lib.cyr"
 include "src/cli.cyr"
+include "tests/scratch.cyr"
 
 var TMP_DIR   = "/tmp/phylax-test-cli";
 var TMP_RULE  = "/tmp/phylax-test-cli/t.yar";
@@ -226,6 +227,81 @@ fn test_daemon_listen() {
     sys_close(lfd);
 
     assert_eq(daemon_listen("/tmp/phylax-no-such-dir/d.sock"), 0 - 2, "an unbindable path reports -2");
+    return 0;
+}
+
+# A client that hangs up before its reply must not end the daemon. Until 1.4.1 the
+# reply was a plain write, which raises SIGPIPE on a closed connection: a mutant that
+# puts it back ends this test with that signal.
+fn test_daemon_reply() {
+    test_group("daemon_reply");
+    var result = run_scan(str_from(TMP_PLAIN), 0);
+    var pair[8];
+
+    assert_eq(sys_socketpair(AF_UNIX, SOCK_STREAM, 0, &pair), 0, "a connected pair");
+    assert_eq(daemon_reply(load32(&pair), result), 29, "the reply is sent whole");
+    var buf[64];
+    assert_eq(sys_read(load32(&pair + 4), &buf, 64), 29, "and arrives");
+    assert_eq(memeq(&buf, "{\"findings\":0,\"status\":\"ok\"}\n", 29), 1, "as daemon_response builds it");
+    sys_close(load32(&pair + 4));
+    assert(daemon_reply(load32(&pair), result) < 0, "a client that is gone is an error, not a signal");
+    sys_close(load32(&pair));
+    return 0;
+}
+
+# A client of the daemon at `sock`: connects, sends TMP_PLAIN's path and returns the
+# connection, or -1.
+fn daemon_client(sock) {
+    var fd = sys_socket(AF_UNIX, SOCK_STREAM, 0);
+    var addr[112];
+    var plen = strlen(sock);
+    store16(&addr, AF_UNIX);
+    memcpy(&addr + 2, sock, plen + 1);
+    if (sys_connect(fd, &addr, 2 + plen + 1) != 0 || sys_write(fd, TMP_PLAIN, strlen(TMP_PLAIN)) <= 0) {
+        sys_close(fd);
+        return 0 - 1;
+    }
+    return fd;
+}
+
+# The same through `phylax daemon` itself. The daemon is stopped while the first client
+# connects, asks and hangs up, so the reply always comes too late.
+fn test_daemon_outlives_a_client() {
+    test_group("daemon_outlives_a_client");
+    var sock = "/tmp/phylax-test-cli/live.sock";
+    xunlink(sock);
+    var pid = sys_fork();
+    if (pid == 0) {
+        sys_dup2(file_open("/dev/null", O_WRONLY, 0), 1);
+        sys_exit(cmd_daemon(sock, 0));
+    }
+    var fd = 0 - 1;
+    for (var i = 0; i < 1000 && fd < 0; i = i + 1) {
+        fd = daemon_client(sock);
+        if (fd < 0) { sleep_ms(10); }
+    }
+    assert(fd >= 0, "the daemon takes a client");
+    var buf[64];
+    assert_eq(sys_read(fd, &buf, 64), 29, "and answers it");
+    sys_close(fd);
+
+    var st[8];
+    sys_kill(pid, 19);  # SIGSTOP
+    assert_eq(sys_waitpid(pid, &st, 2), pid, "stopped");  # WUNTRACED
+    fd = daemon_client(sock);
+    assert(fd >= 0, "a client asks");
+    sys_close(fd);
+    sys_kill(pid, 18);  # SIGCONT
+
+    fd = daemon_client(sock);
+    assert(fd >= 0, "the next one still finds the daemon");
+    var n = 0 - 1;
+    if (fd >= 0) { n = sys_read(fd, &buf, 64); sys_close(fd); }
+    assert_eq(n, 29, "which answers it");
+    assert_eq(memeq(&buf, "{\"findings\":0,\"status\":\"ok\"}\n", 29), 1, "as usual");
+    sys_kill(pid, 9);
+    sys_waitpid(pid, &st, 0);
+    xunlink(sock);
     return 0;
 }
 
@@ -595,6 +671,269 @@ fn test_intel_import() {
     return 0;
 }
 
+# ----------------------------------------------------------------
+# rules fetch: a piece of a rule file is not the rule file. The stdlib's client reads
+# 64 KiB and calls that a success, and does not compare what came with Content-Length.
+# ----------------------------------------------------------------
+
+fn whole(head, body_len) {
+    var h = str_from(head);
+    return http_answer_is_whole(str_data(h), str_len(h) + body_len, body_len);
+}
+
+fn test_answer_is_whole() {
+    test_group("answer_is_whole");
+    # The body is not read, so none is behind these heads.
+    assert_eq(whole("HTTP/1.0 200 OK\r\nContent-Length: 40\r\n\r\n", 40), 1, "as long as it says");
+    assert_eq(whole("HTTP/1.0 200 OK\r\nContent-Length: 40\r\n\r\n", 39), 0, "one byte short");
+    assert_eq(whole("HTTP/1.0 200 OK\r\nCONTENT-length:\t40\r\n\r\n", 40), 1, "the name in capitals, a tab");
+    assert_eq(whole("HTTP/1.0 200 OK\r\nCONTENT-length:\t40\r\n\r\n", 39), 0, "and that one byte short");
+    assert_eq(whole("HTTP/1.0 200 OK\r\nContent-Length:40\r\nA: b\r\n\r\n", 40), 1, "no space, not last");
+    assert_eq(whole("HTTP/1.0 200 OK\r\nContent-Length: 9750\r\n\r\n", 9750), 1, "every digit counts");
+    assert_eq(whole("HTTP/1.0 200 OK\r\nContent-Length: many\r\n\r\n", 40), 0, "a length that is no number");
+    assert_eq(whole("HTTP/1.0 200 OK\r\nContent-Length: 9999999999999999999\r\n\r\n", 40), 0, "one past an i64");
+    assert_eq(whole("HTTP/1.0 200 OK\r\nX-Content-Length: 41\r\n\r\n", 40), 2, "another header is no length");
+    # 19 bytes of head: 65,535 bytes in all, then the client's limit
+    assert_eq(whole("HTTP/1.0 200 OK\r\n\r\n", 65516), 2, "no length, and the connection ended");
+    assert_eq(whole("HTTP/1.0 200 OK\r\n\r\n", 65517), 0, "no length, and the client stopped reading");
+    return 0;
+}
+
+# ----------------------------------------------------------------
+# Saving a rules file: a full disk leaves the old one. Until 1.4.1 it was gone, and a
+# part of the new one was in its place.
+# ----------------------------------------------------------------
+
+# Let this process write files of at most `bytes` bytes (0 - 1: any size). A write past
+# that fails with EFBIG, as one to a full disk does with ENOSPC. The stdlib has no
+# setrlimit, so this is prlimit64; RLIMIT_FSIZE is 1.
+fn limit_file_size(bytes) {
+    var lim[16];
+    if (sys_getrlimit(1, &lim) != 0) { return 0 - 1; }
+    store64(&lim, bytes);
+    if (bytes < 0) { store64(&lim, load64(&lim + 8)); }
+    signal_ignore(25);  # SIGXFSZ
+    #ifdef CYRIUS_ARCH_X86
+    return syscall(302, 0, 1, &lim, 0);
+    #endif
+    #ifdef CYRIUS_ARCH_AARCH64
+    return syscall(261, 0, 1, &lim, 0);
+    #endif
+}
+
+# The file `path` holds the C string `want`, and nothing else.
+fn file_holds(path, want) {
+    var got = phylax_read_file(path);
+    if (got == 0) { return 0; }
+    return str_eq(got, str_from(want));
+}
+
+fn mode_of(path) {
+    var st[STAT_BUFSZ];
+    if (xstat(path, &st) < 0) { return 0 - 1; }
+    return load64(&st + STAT_MODE) & 0o777;
+}
+
+fn test_save_whole_file() {
+    test_group("save_whole_file");
+    var dir = "/tmp/phylax-test-cli/save";
+    var f = "/tmp/phylax-test-cli/save/r.yar";
+    var link = "/tmp/phylax-test-cli/save/link.yar";
+    xmkdir(dir, 448);
+    sys_chmod(dir, 448);
+    xunlink(link);
+    xunlink(f);
+
+    assert_eq(save_whole_file(f, "old", 3), 1, "a new file");
+    assert_eq(file_holds(f, "old"), 1, "with its contents");
+    sys_chmod(f, 0o600);
+    assert_eq(save_whole_file(f, "newer", 5), 1, "a new version of it");
+    assert_eq(file_holds(f, "newer"), 1, "with those contents");
+    assert_eq(mode_of(f), 0o600, "and the permissions of the old one");
+
+    xsymlink("r.yar", link);
+    assert_eq(save_whole_file(link, "linked", 6), 1, "through a link");
+    assert_eq(phylax_lstat_kind(link), PHYLAX_KIND_LINK, "which stays one");
+    assert_eq(file_holds(f, "linked"), 1, "the file it names has the contents");
+
+    assert_eq(limit_file_size(4), 0, "no room for more than 4 bytes");
+    var saved = save_whole_file(f, "too long", 8);
+    limit_file_size(0 - 1);
+    assert_eq(saved, 0, "a file that does not fit is not saved");
+    assert_eq(file_holds(f, "linked"), 1, "and the old one is whole");
+    assert_eq(vec_len(dir_list(str_from(dir))), 2, "with nothing else left in the folder");
+
+    # A folder that takes no new file: the old one is written into, as it always was.
+    # (root may create one there all the same.)
+    sys_chmod(dir, 0o500);
+    saved = save_whole_file(f, "inside", 6);
+    sys_chmod(dir, 448);
+    assert_eq(saved, 1, "a file in a folder that takes no other");
+    assert_eq(file_holds(f, "inside"), 1, "has the new contents");
+
+    var me = sys_geteuid();
+    assert_eq(save_goes_into(f, me), 0, "our own file is replaced");
+    assert_eq(save_goes_into(f, me + 1), 1, "another user's is written into");
+    assert_eq(save_goes_into("/dev/null", me), 1, "so is a device");
+    assert_eq(save_goes_into("/dev/null", 0), 1, "whoever asks");
+    assert_eq(save_goes_into("/tmp/phylax-test-cli/save/none", me), 0, "nothing there: a new file");
+    if (me != 0) {
+        sys_chmod(f, 0o400);
+        assert_eq(save_goes_into(f, me), 1, "a write-protected file is not replaced");
+        assert_eq(save_whole_file(f, "over", 4), 0, "nor written");
+        assert_eq(file_holds(f, "inside"), 1, "it stays as it was");
+        sys_chmod(f, 0o600);
+    }
+
+    # Linux's numbers.
+    assert_eq(disk_refused(0 - 5), 1, "EIO is the disk");
+    assert_eq(disk_refused(0 - 27), 1, "so is EFBIG");
+    assert_eq(disk_refused(0 - 28), 1, "and ENOSPC");
+    assert_eq(disk_refused(0 - 122), 1, "and EDQUOT");
+    assert_eq(disk_refused(0 - 13), 0, "EACCES is the folder");
+    assert_eq(disk_refused(0 - 16), 0, "and EBUSY a mount point");
+    return 0;
+}
+
+# `phylax intel import` saves the same way. It writes to the current folder.
+fn test_intel_import_full_disk() {
+    test_group("intel_import_full_disk");
+    var feed = "/tmp/phylax-test-cli/feed.json";
+    var rules = "/tmp/phylax-test-cli/phylax-intel.yar";
+    write_fixture(feed, str_from("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"));
+    xunlink(rules);
+    var home[4096];
+    assert(sys_getcwd(&home, 4096) > 0, "the current folder");
+    sys_chdir("/tmp/phylax-test-cli");
+    assert_eq(cmd_intel_import(feed), 0, "a feed is imported");
+    var first = phylax_read_file(rules);
+    limit_file_size(20);
+    var rc = cmd_intel_import(feed);
+    limit_file_size(0 - 1);
+    sys_chdir(&home);
+    assert_eq(rc, 1, "no room is an error");
+    var second = phylax_read_file(rules);
+    assert(first != 0 && second != 0 && str_len(first) > 20 && str_eq(first, second), "and the rules of before stay");
+    return 0;
+}
+
+# Listen on a loopback port the kernel picks. Returns the port (the listening fd is
+# stored at out_fd), or 0. ⚠ Not a fixed range: a server that closes first leaves its
+# port in TIME_WAIT for a minute.
+fn http_test_listen(out_fd) {
+    var lt, lfd = tcp_socket();
+    if (is_err_result(lt) == 1) { return 0; }
+    var bt, bv = sock_bind(lfd, INADDR_LOOPBACK(), 0);
+    var st, sv = sock_listen(lfd, 4);
+    var name[16];
+    var len[8];
+    store32(&len, 16);
+    if (is_err_result(bt) == 1 || is_err_result(st) == 1 || sys_getsockname(lfd, &name, &len) != 0) {
+        sys_close(lfd);
+        return 0;
+    }
+    store64(out_fd, lfd);
+    return (load8(&name + 2) << 8) | load8(&name + 3);
+}
+
+# cmd_rules_fetch from a one-shot server that sends the Str `answer`, saving to `out`.
+fn fetch_from_server(answer, out) {
+    var lfd_slot[8];
+    var port = http_test_listen(&lfd_slot);
+    if (port == 0) { return 0 - 1; }
+    var lfd = load64(&lfd_slot);
+    var pid = sys_fork();
+    if (pid == 0) {
+        var ct, cfd = sock_accept(lfd);
+        var buf[2048];
+        var rt, rn = sock_recv(cfd, &buf, 2048);
+        sock_send_all(cfd, str_data(answer), str_len(answer));
+        sys_close(cfd);
+        sys_exit(0);
+    }
+    sys_close(lfd);
+    var url = str_cat(str_cat(str_from("http://127.0.0.1:"), str_from_int(port)), str_from("/r.yar"));
+    var rc = cmd_rules_fetch(str_to_cstr(url), out);
+    sys_kill(pid, 9);
+    var wst[8];
+    sys_waitpid(pid, &wst, 0);
+    return rc;
+}
+
+# What fetch_from_server prints, as a Str; for an `answer` of 0, what an https:// address
+# prints.
+fn fetch_says(answer, out) {
+    var log = "/tmp/phylax-test-cli/said.txt";
+    var keep = sys_dup(1);
+    var fd = file_open(log, O_WRONLY | O_CREAT | O_TRUNC, 0o600);
+    sys_dup2(fd, 1);
+    if (answer == 0) {
+        cmd_rules_fetch("https://127.0.0.1/r.yar", out);
+    } else {
+        fetch_from_server(answer, out);
+    }
+    sys_dup2(keep, 1);
+    sys_close(fd);
+    sys_close(keep);
+    return phylax_read_file(log);
+}
+
+fn test_rules_fetch() {
+    test_group("rules_fetch");
+    var out = "/tmp/phylax-test-cli/fetched.yar";
+    var rule = str_from("rule fetched { strings: $a = \"phylax-fetched\" condition: $a }\n");
+    var head = str_cat(str_from("HTTP/1.0 200 OK\r\nContent-Length: "), str_from_int(str_len(rule)));
+    var answer = str_cat(str_cat(head, str_from("\r\n\r\n")), rule);
+
+    assert_eq(fetch_from_server(answer, out), 0, "a whole rule file is saved");
+    var got = phylax_read_file(out);
+    assert(got != 0 && str_eq(got, rule), "byte for byte");
+
+    # The server breaks off one byte before the end: the file saved before stays.
+    assert_eq(fetch_from_server(str_new(str_data(answer), str_len(answer) - 1), out), 1, "a broken answer is an error");
+    got = phylax_read_file(out);
+    assert(got != 0 && str_eq(got, rule), "and saves nothing");
+
+    # 70,000 bytes of comment behind the rule: more than the client reads.
+    var pad = alloc(70000);
+    memset(pad, 0x2F, 70000);
+    var big = str_cat(str_from("HTTP/1.0 200 OK\r\n\r\n"), str_cat(rule, str_new(pad, 70000)));
+    assert_eq(fetch_from_server(big, out), 1, "an answer past the client's limit is an error");
+    got = phylax_read_file(out);
+    assert(got != 0 && str_eq(got, rule), "and saves nothing either");
+
+    assert_eq(fetch_from_server(str_from("HTTP/1.0 404 No\r\n\r\nno"), out), 1, "404 is an error");
+    assert_eq(fetch_from_server(str_from("HTTP/1.0 200 OK\r\n\r\n"), out), 1, "an empty answer is an error");
+    assert_eq(fetch_from_server(answer, "/tmp/phylax-test-cli/none/f.yar"), 1, "so is a path that cannot be written");
+    #ifdef CYRIUS_TARGET_LINUX
+    assert_eq(fetch_from_server(answer, "/dev/full"), 1, "a disk with no room left is an error");
+    #endif
+    assert_eq(cmd_rules_fetch("https://127.0.0.1/r.yar", out), 1, "https is refused");
+
+    # A full disk: the file saved before stays, byte for byte.
+    limit_file_size(20);
+    var rc = fetch_from_server(answer, out);
+    limit_file_size(0 - 1);
+    assert_eq(rc, 1, "no room for the file is an error");
+    got = phylax_read_file(out);
+    assert(got != 0 && str_eq(got, rule), "and the old one stays");
+
+    # Without a Content-Length nobody can tell a whole answer from a cut one. It is saved,
+    # and the user is told.
+    var said = fetch_says(str_cat(str_from("HTTP/1.0 200 OK\r\n\r\n"), rule), out);
+    assert(phylax_str_contains(said, str_from("did not say how long")), "no length: the user is told");
+    assert(phylax_str_contains(said, str_from("1 rule(s) loaded")), "and the file is saved");
+    said = fetch_says(answer, out);
+    assert(phylax_str_contains(said, str_from("did not say")) == 0, "a length: nothing to tell");
+    said = fetch_says(0, out);
+    assert(phylax_str_contains(said, str_from("http:// only")), "https: the user is told why not");
+
+    # Only the headers give the length, whatever the file says.
+    var talks = str_cat(str_from("HTTP/1.0 200 OK\r\n\r\n/*\nContent-Length: 99999\n*/\n"), rule);
+    assert_eq(fetch_from_server(talks, out), 0, "a file that has such a line itself is whole");
+    return 0;
+}
+
 fn main() {
     phylax_init();
     setup_fixtures();
@@ -606,6 +945,8 @@ fn main() {
     test_path_has_extension();
     test_watch_mask();
     test_daemon_listen();
+    test_daemon_reply();
+    test_daemon_outlives_a_client();
     test_config_apply_toml();
     test_custom_rules_load_once();
     test_config_precedence();
@@ -618,6 +959,12 @@ fn main() {
     test_rules_must_load();
     test_rules_before_threads();
     test_intel_import();
+    test_answer_is_whole();
+    test_save_whole_file();
+    test_intel_import_full_disk();
+    test_rules_fetch();
+
+    assert_eq(scratch_remove(TMP_DIR), 0, "nothing stays in /tmp");
 
     return assert_summary();
 }

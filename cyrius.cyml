@@ -5,7 +5,7 @@ description = "Threat detection — YARA rules, entropy, magic bytes, PE/ELF par
 license = "GPL-3.0-only"
 repository = "https://github.com/MacCracken/phylax"
 language = "cyrius"
-cyrius = "6.7.18"
+cyrius = "6.7.24"
 
 [build]
 entry = "src/main.cyr"
@@ -129,8 +129,8 @@ stdlib = [
 #
 # Both modules used to be git-dep blocks in this manifest. The toolchain
 # snapshot now vendors them. 6.5.35 folded exactly the versions this repo
-# used to pin forward by hand (sakshi 2.4.11, sigil 3.12.9); the 6.7.18
-# snapshot this manifest pins folds sakshi 2.5.10 and sigil 3.13.15.
+# used to pin forward by hand (sakshi 2.4.11, sigil 3.12.9); the 6.7.24
+# snapshot this manifest pins folds sakshi 2.7.1 and sigil 3.14.9.
 #
 # WARNING: the declaration SHAPE is load-bearing, not just the version.
 # `cyrius distlib` classifies a git dep OUT of the stdlib leaves, so a folded
@@ -174,14 +174,14 @@ stdlib = [
 # `dist/bote-core.cyr` — which excludes `events_majra.cyr` — nothing
 # in phylax's link closure references majra (phylax src calls no
 # `pubsub_*`/`counter_*`), so these modules now stage but DCE-prune.
-# Still true at bote 3.8.11. Kept + version-tracked for now, at 2.13.0
-# to match the majra that bote 3.8.11 itself pins, so the two never
+# Still true at bote 3.9.0. Kept + version-tracked for now, at 2.13.1
+# to match the majra that bote 3.9.0 itself pins, so the two never
 # diverge inside one link. A candidate for removal in a
 # dedicated dep-pruning pass (not folded into this pin sweep) — see
 # the note over `[deps.libro]` for what that pass would also reclaim.
 [deps.majra]
 git = "https://github.com/MacCracken/majra.git"
-tag = "2.13.0"
+tag = "2.13.1"
 modules = ["src/pubsub.cyr", "src/counter.cyr"]
 
 # bote 3.x reorganized its module layout: `dispatch.cyr` now pulls
@@ -199,7 +199,7 @@ modules = ["src/pubsub.cyr", "src/counter.cyr"]
 # NOT used — it references libro/majra symbols and drags the whole
 # transport + audit stack in for three functions.)
 #
-# At 3.8.x bote-core is 824 fns at 3.8.11 (673 at 3.8.6, 306 at 3.4.10) and its own requires block
+# bote-core is 992 fns at 3.9.0 (824 at 3.8.11, 306 at 3.4.10) and its own requires block
 # names only `hashmap sys`, so phylax's dist sidecars now derive sigil / bayan
 # / tagged themselves (1.3.1). phylax also uses `tool_registry_new`,
 # `dispatcher_new`, `tool_schema_from_json` (3.8.3+) and, in tests, bote's
@@ -209,7 +209,7 @@ modules = ["src/pubsub.cyr", "src/counter.cyr"]
 # JSON cstr. Until 1.3.1 phylax passed Strs and registered nothing.
 [deps.bote]
 git = "https://github.com/MacCracken/bote.git"
-tag = "3.8.11"
+tag = "3.9.0"
 modules = ["dist/bote-core.cyr"]
 
 # Explicit libro pin — now a pure belt-and-suspenders alignment, not
@@ -222,15 +222,20 @@ modules = ["dist/bote-core.cyr"]
 # phylax's link closure references libro at all — phylax never called it
 # directly, and the core bundle no longer pulls it — so this module now
 # stages but DCE-prunes. Kept to (a) document the resolved version
-# explicitly at phylax's manifest and (b) stay aligned with bote 3.8.11's
-# own transitive libro pin (2.11.3), so the two never diverge. Like the
+# explicitly at phylax's manifest and (b) stay aligned with bote 3.9.0's
+# own transitive libro pin (2.15.0), so the two never diverge. Like the
 # majra block above, a candidate for a dedicated dep-pruning pass.
 #
 # WARNING, measured at 1.2.5: deleting this block does NOT reclaim
 # anything. The pull survives transitively through bote 3.3.7, phylax
 # merely loses control of the version, and a LARGER majra bundle gets
 # staged (locked files 65 -> 79). So the block stays until the real fix
-# lands upstream, which is this:
+# lands upstream. Measured again at 1.4.1 without either block (cyrius
+# 6.7.24, bote 3.9.0): 69 -> 68 locked files, bote's whole majra bundle
+# instead of the two modules above, and five warnings: majra's four
+# PRIORITY_* values differ from src/queue.cyr's, and its err_name is a
+# function that src/types.cyr defines too. The history of the sigil
+# half of the cost, since resolved:
 #
 # libro 2.8.12 declares sigil as a GIT dep (`src/sha256.cyr`,
 # `src/hex.cyr`, `src/sha_ni.cyr`, `dist/sigil-mldsa.cyr`), so those
@@ -247,9 +252,9 @@ modules = ["dist/bote-core.cyr"]
 # lib/sigil_*.cyr and sigil-mldsa leaves are gone from cyrius.lock (67 -> 65
 # files), the 232 duplicate-fn build warnings they caused are gone, and the
 # DCE binary is 915,728 -> 866,640 B against the same tree on 6.6.2. libro
-# 2.11.3 still declares sigil as a git dep (3.13.15 -- the same version the
-# 6.7.18 snapshot folds), and that is inert here too: the fold is the package.
+# 2.15.0 still declares sigil as a git dep (3.14.9 -- the same version the
+# 6.7.24 snapshot folds), and that is inert here too: the fold is the package.
 [deps.libro]
 git = "https://github.com/MacCracken/libro.git"
-tag = "2.11.3"
+tag = "2.15.0"
 modules = ["dist/libro.cyr"]

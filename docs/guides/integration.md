@@ -29,7 +29,7 @@ Phylax sends a chat completion request to `{base_url}/v1/chat/completions`:
   "model": "gpt-4",
   "messages": [
     {"role": "system", "content": "You are a cybersecurity threat triage assistant. Respond with valid JSON only."},
-    {"role": "user", "content": "<finding details: rule name, severity, description, metadata>"}
+    {"role": "user", "content": "<finding details: rule name, severity, category, description>"}
   ],
   "temperature": 0
 }
@@ -54,7 +54,13 @@ When `--triage` is enabled, each finding includes a triage line:
 
 ## Daimon Orchestrator
 
-Phylax registers as a threat-scanning agent with the [Daimon](https://github.com/MacCracken/agnosticos) orchestrator for centralized agent management.
+Library functions (`dist/phylax.cyr`) to register a threat-scanning agent with the
+[Daimon](https://github.com/MacCracken/daimon) orchestrator. No `phylax` command calls them.
+
+⚠ **They do not match daimon 2.5.6.** What follows is what phylax sends. daimon registers at
+`POST /v1/agents` and answers with a numeric `id`, removes an agent with
+`DELETE /v1/agents/{id}`, and has no heartbeat route. See "The daimon client" in the
+[roadmap](../development/roadmap.md).
 
 ### Registration
 
@@ -82,6 +88,9 @@ POST {base_url}/v1/agents/register
 
 The returned `agent_id` is validated against path traversal characters before use.
 
+Heartbeat and deregistration count as done when the answer is a 2xx (since 1.4.1; before,
+a request that reached nobody counted too).
+
 ### Heartbeat
 
 ```
@@ -103,7 +112,7 @@ POST {base_url}/v1/agents/{agent_id}/heartbeat
 POST {base_url}/v1/agents/{agent_id}/deregister
 ```
 
-Uses POST with `_method` override as the Cyrius HTTP layer only supports POST/GET.
+A POST, because `http_post` can send nothing else.
 
 **Request:**
 
@@ -262,7 +271,8 @@ The daemon provides a simple Unix domain socket interface for local tool integra
 
 Where `N` is the count of threat findings detected. Check `status` before `findings`: a
 path that was not scanned answers
-`{"findings":0,"status":"error","error":"<reason>"}` (since 1.3.4).
+`{"findings":0,"status":"error","error":"<reason>"}` (since 1.3.4). A client may hang up
+without reading the reply (since 1.4.1; that ended the daemon before).
 
 ### Client Examples
 
@@ -311,7 +321,8 @@ phylax scan /build/output --severity-threshold info
 
 ### Exit Code Control
 
-The `--exit-code` flag sets the specific exit code returned when the threshold is met:
+The `--exit-code` flag sets the specific exit code returned when the threshold is met. Use a
+number from 1 to 255: phylax does not refuse others, and 256 would exit 0.
 
 ```bash
 phylax scan /build --severity-threshold medium --exit-code 3
